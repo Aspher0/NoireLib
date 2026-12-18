@@ -6,31 +6,36 @@
         <LangVersion>latest</LangVersion>
         <Nullable>enable</Nullable>
         <ImplicitUsings>disable</ImplicitUsings>
-        <Title>NoireLib.Client - NoireRemote and NoireWebsocket</Title>
+        <Title>NoireLib.Client - NoireRemote, NoireWebsocket and NoireDatabase</Title>
         <Authors>Aspher0</Authors>
-        <Description>The external half of NoireLib providing the NoireRemote listener, the wire contract, endpoint discovery and the caller entry point, plus NoireWebsocket's four client transports (raw RFC 6455, server-sent events, long-polling and Socket.IO) and its WebSocket server.</Description>
+        <Description>The external half of NoireLib providing the NoireRemote listener, the wire contract, endpoint discovery and the caller entry point, plus NoireWebsocket's four client transports (raw RFC 6455, server-sent events, long-polling and Socket.IO) and its WebSocket server, and NoireDatabase, the SQLite model layer with its query builder and migrations.</Description>
         <Copyright>© 2026 Aspher0</Copyright>
         <RepositoryUrl>https://github.com/Aspher0/NoireLib</RepositoryUrl>
         <RepositoryType>git</RepositoryType>
-        <PackageTags>NoireLib;NoireRemote;NoireWebsocket;Dalamud;Plugin;Aspher0;Library;Http;Websocket;SocketIO;Sse;Client;Server</PackageTags>
+        <PackageTags>NoireLib;NoireRemote;NoireWebsocket;NoireDatabase;Dalamud;Plugin;Aspher0;Library;Http;Websocket;SocketIO;Sse;SQLite;Database;Client;Server</PackageTags>
         <NeutralLanguage>en</NeutralLanguage>
         <PackageId>NoireLib.Client</PackageId>
         <PackageLicenseFile>LICENSE</PackageLicenseFile>
         <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
         <PackageReadmeFile>Nuget_README.md</PackageReadmeFile>
         <GenerateDocumentationFile>true</GenerateDocumentationFile>
-        <Configurations>Debug;Release;PublicRelease</Configurations>
+        <Platforms>AnyCPU;x64</Platforms>
+        <Configurations>Debug;Release;PublicRelease;PluginPublicRelease</Configurations>
         <AssemblyName>NoireLib.Client</AssemblyName>
         <RootNamespace>NoireLib.Remote</RootNamespace>
         <OutputPath>bin\$(Configuration)\</OutputPath>
     </PropertyGroup>
 
-    <PropertyGroup Condition="'$(Configuration)'=='Release' or '$(Configuration)'=='PublicRelease'">
+    <PropertyGroup Condition="'$(Configuration)'=='Release' or '$(Configuration)'=='PublicRelease' or '$(Configuration)'=='PluginPublicRelease'">
         <Optimize>true</Optimize>
         <DebugType>none</DebugType>
     </PropertyGroup>
 
     <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+      <DebugType>none</DebugType>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
       <DebugType>none</DebugType>
     </PropertyGroup>
 
@@ -54,6 +59,16 @@
         <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
         <PackageReference Include="SocketIOClient" Version="3.1.2" />
         <PackageReference Include="SocketIO.Serializer.NewtonsoftJson" Version="3.1.2" />
+        <PackageReference Include="System.Data.SQLite" Version="2.0.4" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\NoireLib.SourceGenerators\NoireLib.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    </ItemGroup>
+
+    <!-- Packed here as well as in NoireLib. NoireLib's dependency on this package excludes its analyzers: a plugin runs the generator once. -->
+    <ItemGroup>
+        <None Include="..\NoireLib.SourceGenerators\bin\$(Configuration)\netstandard2.0\NoireLib.SourceGenerators.dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
     </ItemGroup>
 
     <ItemGroup>

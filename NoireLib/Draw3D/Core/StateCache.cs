@@ -4,10 +4,12 @@ using TerraFX.Interop.Windows;
 
 namespace NoireLib.Draw3D.Core;
 
-// CompositeRgb masks off the alpha write. The composite never writes the present buffer's alpha.
-internal enum BlendKey { Opaque = 0, Premultiplied = 1, Additive = 2, CompositeRgb = 3, Max = 4 }
+// CompositeRgb masks off the alpha write and leaves the target's alpha as it was. CompositeCover writes the same
+// color and scales the target's alpha down by the layer's coverage: what the layer covers no longer carries the
+// game's own alpha marks.
+internal enum BlendKey { Opaque = 0, Premultiplied = 1, Additive = 2, CompositeRgb = 3, Max = 4, CompositeCover = 5 }
 
-internal enum DepthKey { WriteGE = 0, ReadGE = 1, Disabled = 2 }
+internal enum DepthKey { WriteGE = 0, ReadGE = 1, Disabled = 2, ReadEqual = 3 }
 
 internal enum RasterKey { CullBack = 0, CullFront = 1, TwoSided = 2, Wire = 3 }
 
@@ -16,8 +18,8 @@ internal enum SamplerKey { PointClamp = 0, LinearWrap = 1, LinearClamp = 2 }
 // Depth bias stays zero. The SRV-compare design needs none.
 internal sealed unsafe class StateCache : IDisposable
 {
-    private readonly ComPtr<ID3D11BlendState>[] blends = new ComPtr<ID3D11BlendState>[5];
-    private readonly ComPtr<ID3D11DepthStencilState>[] depths = new ComPtr<ID3D11DepthStencilState>[3];
+    private readonly ComPtr<ID3D11BlendState>[] blends = new ComPtr<ID3D11BlendState>[6];
+    private readonly ComPtr<ID3D11DepthStencilState>[] depths = new ComPtr<ID3D11DepthStencilState>[4];
     private readonly ComPtr<ID3D11RasterizerState>[] rasters = new ComPtr<ID3D11RasterizerState>[4];
     private readonly ComPtr<ID3D11SamplerState>[] samplers = new ComPtr<ID3D11SamplerState>[3];
 
@@ -44,11 +46,12 @@ internal sealed unsafe class StateCache : IDisposable
                 break;
             case BlendKey.Premultiplied:
             case BlendKey.CompositeRgb:
+            case BlendKey.CompositeCover:
                 rt.BlendEnable = BOOL.TRUE;
                 rt.SrcBlend = D3D11_BLEND.D3D11_BLEND_ONE;
                 rt.DestBlend = D3D11_BLEND.D3D11_BLEND_INV_SRC_ALPHA;
                 rt.BlendOp = D3D11_BLEND_OP.D3D11_BLEND_OP_ADD;
-                rt.SrcBlendAlpha = D3D11_BLEND.D3D11_BLEND_ONE;
+                rt.SrcBlendAlpha = key == BlendKey.CompositeCover ? D3D11_BLEND.D3D11_BLEND_ZERO : D3D11_BLEND.D3D11_BLEND_ONE;
                 rt.DestBlendAlpha = D3D11_BLEND.D3D11_BLEND_INV_SRC_ALPHA;
                 rt.BlendOpAlpha = D3D11_BLEND_OP.D3D11_BLEND_OP_ADD;
                 if (key == BlendKey.CompositeRgb)
@@ -94,7 +97,7 @@ internal sealed unsafe class StateCache : IDisposable
         {
             DepthEnable = key == DepthKey.Disabled ? BOOL.FALSE : BOOL.TRUE,
             DepthWriteMask = key == DepthKey.WriteGE ? D3D11_DEPTH_WRITE_MASK.D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK.D3D11_DEPTH_WRITE_MASK_ZERO,
-            DepthFunc = D3D11_COMPARISON_FUNC.D3D11_COMPARISON_GREATER_EQUAL,
+            DepthFunc = key == DepthKey.ReadEqual ? D3D11_COMPARISON_FUNC.D3D11_COMPARISON_EQUAL : D3D11_COMPARISON_FUNC.D3D11_COMPARISON_GREATER_EQUAL,
             StencilEnable = BOOL.FALSE,
         };
 

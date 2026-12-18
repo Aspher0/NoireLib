@@ -1,3 +1,4 @@
+using NoireLib.Draw3D.Core;
 using NoireLib.Draw3D.Enums;
 using NoireLib.Draw3D.Geometry;
 using NoireLib.Draw3D.Materials;
@@ -20,8 +21,13 @@ public sealed partial class SceneNode
     internal Scene3D? SceneRef;
     internal bool Destroyed;
 
+    // The pick index this node is registered in, and whether it changed since that index was built.
+    internal ScenePickIndex? PickIndex;
+    internal bool PickLoose;
+
     // Null for a shared mesh.
     private Mesh? ownedMesh;
+    private ShadowCasterKind shadowCasterKind;
 
     /// <summary>Optional debug/lookup name.</summary>
     public string? Name { get; set; }
@@ -44,6 +50,52 @@ public sealed partial class SceneNode
     // The scene pass skips the node that frame. Visible = false would also remove it from picking.
     internal long GameLitFrameId;
 
+    // The present the node was queued into the game's G-buffer at, for LightingSource.GameGBuffer.
+    internal long GBufferPresent = -1;
+
+    internal long ManualShadowPresent;
+
+    // The poses the last two presents queued into the game's frames (shadow casters, G-buffer, occlusion), with the
+    // present each was queued at. A frame the game drew from one draws this pass's meshes at the same pose.
+    private Matrix4x4 framePose;
+    private Matrix4x4 earlierFramePose;
+    private long framePosePresent = -1;
+    private long earlierFramePosePresent = -1;
+
+    internal void NoteFramePose(in Matrix4x4 world, long present)
+    {
+        if (present == framePosePresent)
+        {
+            framePose = world;
+            return;
+        }
+
+        earlierFramePose = framePose;
+        earlierFramePosePresent = framePosePresent;
+        framePose = world;
+        framePosePresent = present;
+    }
+
+    internal bool HasFramePose(long present) => present >= 0 && present == framePosePresent;
+
+    internal bool TryGetFramePose(long present, out Matrix4x4 world)
+    {
+        if (present >= 0 && present == framePosePresent)
+        {
+            world = framePose;
+            return true;
+        }
+
+        if (present >= 0 && present == earlierFramePosePresent)
+        {
+            world = earlierFramePose;
+            return true;
+        }
+
+        world = default;
+        return false;
+    }
+
     /// <summary>The node's renderer, when one was attached via <see cref="SetMesh"/>.</summary>
     public MeshRenderer? Renderer { get; private set; }
 
@@ -56,6 +108,7 @@ public sealed partial class SceneNode
             lock (Scene3D.GraphLock)
             {
                 localPosition = value;
+                InvalidateGroupBounds(includeSelf: false);
                 MarkDirty();
             }
         }
@@ -70,6 +123,7 @@ public sealed partial class SceneNode
             lock (Scene3D.GraphLock)
             {
                 localRotation = value;
+                InvalidateGroupBounds(includeSelf: false);
                 MarkDirty();
             }
         }
@@ -84,6 +138,7 @@ public sealed partial class SceneNode
             lock (Scene3D.GraphLock)
             {
                 localScale = value;
+                InvalidateGroupBounds(includeSelf: false);
                 MarkDirty();
             }
         }
@@ -134,6 +189,9 @@ public sealed partial class SceneNode
             ThrowIfDestroyed();
             DisposeOwnedMeshNoLock();
             Renderer = new MeshRenderer(this, mesh, material);
+            SetShadowCasterKind(ShadowCasterRoster.Classify(material));
+            InvalidateGroupBounds(includeSelf: true);
+            SceneRef?.PickIndex?.NotifyChanged(this);
             return Renderer;
         }
     }
@@ -159,7 +217,37 @@ public sealed partial class SceneNode
             DisposeOwnedMeshNoLock();
             ownedMesh = mesh;
             Renderer = new MeshRenderer(this, mesh, material);
+            SetShadowCasterKind(ShadowCasterRoster.Classify(material));
+            InvalidateGroupBounds(includeSelf: true);
+            SceneRef?.PickIndex?.NotifyChanged(this);
             return Renderer;
+        }
+    }
+
+    internal void OnShadowMaterialChanged(MeshRenderer renderer, ShadowCasterKind kind)
+    {
+        if (ReferenceEquals(Renderer, renderer))
+            SetShadowCasterKind(kind);
+    }
+
+    private void SetShadowCasterKind(ShadowCasterKind kind)
+    {
+        if (shadowCasterKind == kind)
+            return;
+
+        SceneRef?.RemoveShadowCaster(this, shadowCasterKind);
+        shadowCasterKind = kind;
+        SceneRef?.AddShadowCaster(this, kind);
+    }
+
+    // The bounds the pick index holds for this node no longer match.
+    internal void OnPickShapeChanged()
+    {
+        lock (Scene3D.GraphLock)
+        {
+            InvalidateGroupBounds(includeSelf: true);
+            MarkDirty();
+            SceneRef?.PickIndex?.NotifyChanged(this);
         }
     }
 
@@ -170,6 +258,8 @@ public sealed partial class SceneNode
         {
             DisposeOwnedMeshNoLock();
             Renderer = null;
+            SetShadowCasterKind(ShadowCasterKind.None);
+            InvalidateGroupBounds(includeSelf: true);
         }
     }
 
@@ -195,8 +285,10 @@ public sealed partial class SceneNode
                     throw new InvalidOperationException("Draw3D: reparenting would create a cycle.");
             }
 
+            InvalidateGroupBounds(includeSelf: false);
             DetachFromParentNoLock();
             parent = newParent;
+            newParent?.InvalidateGroupBounds(includeSelf: true);
             if (newParent != null)
             {
                 newParent.Children.Add(this);
@@ -219,9 +311,43 @@ public sealed partial class SceneNode
             if (Destroyed)
                 return;
 
+            InvalidateGroupBounds(includeSelf: false);
             DetachFromParentNoLock();
             DestroyRecursiveNoLock();
         }
+    }
+
+    // Caller holds GraphLock. A detached copy of this subtree drawing the same meshes and materials.
+    internal SceneNode CloneSubtreeDetached()
+    {
+        var clone = new SceneNode(null, Name)
+        {
+            localPosition = localPosition,
+            localRotation = localRotation,
+            localScale = localScale,
+            Layer = Layer,
+            Visible = Visible,
+            CullAsGroup = CullAsGroup,
+        };
+
+        if (Renderer is { } renderer)
+        {
+            clone.Renderer = new MeshRenderer(clone, renderer.Mesh, renderer.Material)
+            {
+                CastsIntoPrivateDepth = renderer.CastsIntoPrivateDepth,
+                Tint = renderer.Tint,
+            };
+            clone.SetShadowCasterKind(ShadowCasterRoster.Classify(renderer.Material));
+        }
+
+        foreach (var child in Children)
+        {
+            var copy = child.CloneSubtreeDetached();
+            copy.parent = clone;
+            clone.Children.Add(copy);
+        }
+
+        return clone;
     }
 
     internal void DestroyRecursiveNoLock()
@@ -229,10 +355,12 @@ public sealed partial class SceneNode
         Destroyed = true;
         DisposeOwnedMeshNoLock();
         Renderer = null;
+        SetShadowCasterKind(ShadowCasterKind.None);
         ReleaseInteraction();
         ReleaseExclusions();
         ReleaseDecalShape();
         ReleaseDecalVolume();
+        ReleaseText();
         SceneRef?.OnNodeRemoved();
         SceneRef = null;
         foreach (var child in Children)
@@ -244,9 +372,12 @@ public sealed partial class SceneNode
     {
         if (!ReferenceEquals(SceneRef, scene))
         {
+            SceneRef?.RemoveShadowCaster(this, shadowCasterKind);
             SceneRef?.OnNodeRemoved();
             scene?.OnNodeAdded();
             SceneRef = scene;
+            scene?.AddShadowCaster(this, shadowCasterKind);
+            scene?.PickIndex?.NotifyChanged(this);
         }
 
         foreach (var child in Children)
@@ -274,16 +405,32 @@ public sealed partial class SceneNode
         var local = Matrix4x4.CreateScale(localScale)
                     * Matrix4x4.CreateFromQuaternion(localRotation)
                     * Matrix4x4.CreateTranslation(localPosition);
-        var world = parent != null ? local * parent.ResolveWorld() : local;
-
-        // Re-oriented onto their plane. The shader needs no surface-mode branching.
-        if (Renderer?.Material is { Domain: MaterialDomain.GroundDecal } decalMat && decalMat.Surface != DecalSurface.Both)
-            world = ConstrainDecalWorld(in world, decalMat.Surface);
+        var world = ConstrainedWorld(parent != null ? local * parent.ResolveWorld() : local);
 
         worldMatrix = world;
         worldDirty = false;
         return worldMatrix;
     }
+
+    // The matrix the meshes draw, pick and bound with. A text's size and its turn to the camera live here, not in the
+    // pose, so the gizmo and the transform fields never see them.
+    internal Matrix4x4 ResolveDrawWorld()
+    {
+        if (parent is { } owner && owner.TextPages.Contains(this))
+            return owner.ResolveDrawWorld();
+
+        var world = ResolveWorld();
+        if (FacingActive)
+            return Matrix4x4.CreateScale(FacingScale) * Matrix4x4.CreateFromQuaternion(FacingRotation) * Matrix4x4.CreateTranslation(world.Translation);
+
+        return FacingScale == 1f ? world : Matrix4x4.CreateScale(FacingScale) * world;
+    }
+
+    // Re-oriented onto their plane. The shader needs no surface-mode branching.
+    private Matrix4x4 ConstrainedWorld(Matrix4x4 world)
+        => Renderer?.Material is { Domain: MaterialDomain.GroundDecal } decalMat && decalMat.Surface != DecalSurface.Both
+            ? ConstrainDecalWorld(in world, decalMat.Surface)
+            : world;
 
     // Local Y stays the projection sweep in both modes.
     private static Matrix4x4 ConstrainDecalWorld(in Matrix4x4 world, DecalSurface surface)
@@ -338,6 +485,7 @@ public sealed partial class SceneNode
             return;
 
         worldDirty = true;
+        SceneRef?.PickIndex?.NotifyChanged(this);
         foreach (var child in Children)
             child.MarkDirty();
     }

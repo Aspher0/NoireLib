@@ -9,19 +9,18 @@ namespace NoireLib.GameWatcher;
 // completions run inline on the framework thread.
 internal static class GameConditionPump
 {
-    private static readonly object Gate = new();
-    private static readonly List<Func<DateTimeOffset, bool>> Waiters = new();
+    private static readonly GameConditionWaiters Shared = new();
+    private static readonly object AttachGate = new();
     private static bool attached;
 
-    // The waiter runs once per framework tick with the UTC time and returns true when its wait completed.
+    // The waiter runs once per framework tick with the UTC time and returns true when its wait completed, which
+    // removes it.
     public static void Register(Func<DateTimeOffset, bool> waiter)
     {
-        ArgumentNullException.ThrowIfNull(waiter);
-    // The callback is invoked once per framework tick with the current UTC time and returns true when the wait completed (the waiter is then removed).
-        lock (Gate)
-        {
-            Waiters.Add(waiter);
+        Shared.Register(waiter);
 
+        lock (AttachGate)
+        {
             if (!attached && NoireService.IsInitialized())
             {
                 NoireService.Framework.Update += OnUpdate;
@@ -30,59 +29,94 @@ internal static class GameConditionPump
         }
     }
 
-    public static int ActiveWaiterCount
-    {
-        get
-        {
-            lock (Gate)
-                return Waiters.Count;
-        }
-    }
+    public static int ActiveWaiterCount => Shared.Count;
 
     private static void OnUpdate(IFramework framework)
     {
-        Func<DateTimeOffset, bool>[] snapshot;
-
-        lock (Gate)
+        lock (AttachGate)
         {
-            if (Waiters.Count == 0)
+            if (Shared.Count == 0)
             {
                 NoireService.Framework.Update -= OnUpdate;
                 attached = false;
                 return;
             }
-
-            snapshot = Waiters.ToArray();
         }
 
-        var now = DateTimeOffset.UtcNow;
-        List<Func<DateTimeOffset, bool>>? completed = null;
+        Shared.Pump(DateTimeOffset.UtcNow);
+    }
+}
 
-        foreach (var waiter in snapshot)
+// The waiters of the pump. Evaluating them once a frame allocates nothing: the copy they run from and the list of
+// completed ones are kept between frames.
+internal sealed class GameConditionWaiters
+{
+    private readonly object gate = new();
+    private readonly List<Func<DateTimeOffset, bool>> waiters = [];
+    private readonly List<Func<DateTimeOffset, bool>> snapshot = [];
+    private readonly List<Func<DateTimeOffset, bool>> completed = [];
+
+    public int Count
+    {
+        get
         {
-            bool done;
+            lock (gate)
+                return waiters.Count;
+        }
+    }
 
-            try
-            {
-                done = waiter(now);
-            }
-            catch (Exception ex)
-            {
-                NoireLogger.LogError<NoireGameWatcher>(ex, "A game-condition waiter threw and was removed.");
-                done = true;
-            }
+    public void Register(Func<DateTimeOffset, bool> waiter)
+    {
+        ArgumentNullException.ThrowIfNull(waiter);
 
-            if (done)
-                (completed ??= new List<Func<DateTimeOffset, bool>>()).Add(waiter);
+        lock (gate)
+            waiters.Add(waiter);
+    }
+
+    // Runs every waiter once. A waiter completing a task can resume its continuation inline and register another
+    // waiter, so the waiters run from a copy and the completed ones are removed afterwards. Framework thread only.
+    public void Pump(DateTimeOffset now)
+    {
+        lock (gate)
+        {
+            snapshot.Clear();
+            snapshot.AddRange(waiters);
         }
 
-        if (completed == null)
-            return;
-
-        lock (Gate)
+        try
         {
-            foreach (var waiter in completed)
-                Waiters.Remove(waiter);
+            foreach (var waiter in snapshot)
+            {
+                bool done;
+
+                try
+                {
+                    done = waiter(now);
+                }
+                catch (Exception ex)
+                {
+                    NoireLogger.LogError<NoireGameWatcher>(ex, "A game-condition waiter threw and was removed.");
+                    done = true;
+                }
+
+                if (done)
+                    completed.Add(waiter);
+            }
+
+            if (completed.Count == 0)
+                return;
+
+            lock (gate)
+            {
+                foreach (var waiter in completed)
+                    waiters.Remove(waiter);
+            }
+        }
+        finally
+        {
+            // The waiters are let go of until the next frame copies them again.
+            snapshot.Clear();
+            completed.Clear();
         }
     }
 }

@@ -4,6 +4,7 @@
 // Params0: x = metallic, y = roughness, z = normal-map strength, w = ORM mode (0 = none, 1 = no occlusion, 2 = with occlusion).
 // Params1: x = DepthFade in world units.
 // Params2: xyz = emissive factor (linear), w = -1 for blend, else the mask cutoff.
+// GAME_LIT: the colour is the game's own lighting of this surface, emission added on top.
 #include "Common.hlsli"
 
 struct VsIn
@@ -13,6 +14,11 @@ struct VsIn
     float2 uv      : TEXCOORD0;
     float4 color   : COLOR0;
     float4 tangent : TANGENT;
+#ifdef INSTANCED
+    // Instance world rows are untransposed (see Unlit.hlsl).
+    float4 i0 : IWORLD0; float4 i1 : IWORLD1; float4 i2 : IWORLD2; float4 i3 : IWORLD3;
+    float4 iColor : ICOLOR;
+#endif
 };
 
 struct PsIn
@@ -29,14 +35,21 @@ struct PsIn
 PsIn vs(VsIn v)
 {
     PsIn o;
-    float4 wp     = mul(float4(v.pos, 1.0), World);
+#ifdef INSTANCED
+    float4x4 world = float4x4(v.i0, v.i1, v.i2, v.i3);
+    float4 tint = v.iColor;
+#else
+    float4x4 world = World;
+    float4 tint = float4(1, 1, 1, 1);
+#endif
+    float4 wp     = mul(float4(v.pos, 1.0), world);
     o.svPos       = mul(wp, ViewProj);
     o.uv          = v.uv;
-    o.color       = v.color * BaseColor;   // both linear per the glTF spec
-    o.worldNormal = mul(float4(v.normal, 0.0), World).xyz;
+    o.color       = v.color * BaseColor * tint;   // all linear per the glTF spec
+    o.worldNormal = mul(float4(v.normal, 0.0), world).xyz;
     o.worldPos    = wp.xyz;
     o.clipZW      = o.svPos.zw;
-    o.worldTangent = float4(mul(float4(v.tangent.xyz, 0.0), World).xyz, v.tangent.w);
+    o.worldTangent = float4(mul(float4(v.tangent.xyz, 0.0), world).xyz, v.tangent.w);
     return o;
 }
 
@@ -45,8 +58,8 @@ float4 ps(PsIn i) : SV_Target
     float alphaCtl = Params2.w;
     float blendMode = alphaCtl < 0.0 ? 1.0 : 0.0;
 
-    float vis = DepthVisibility(DisplayUv(i.svPos), i.clipZW.y, Params1.x);
-    if (blendMode < 0.5 && vis < 0.5)
+    float vis = LayerVisibility(DisplayUv(i.svPos), i.clipZW.y, Params1.x, blendMode < 0.5);
+    if (blendMode < 0.5 && vis <= 0.0)
         discard;                            // occlusion kills the pixel
 
     float4 texel = BaseTex.Sample(BaseSamp, i.uv);
@@ -54,6 +67,15 @@ float4 ps(PsIn i) : SV_Target
     if (blendMode < 0.5 && alphaCtl > 0.0 && alpha < alphaCtl)
         discard;                            // MASK cutoff
 
+#ifdef GAME_LIT
+    float3 lit = GameLitAt(i.svPos);
+    float3 display = LinearToSrgb(SrgbToLinear(lit) + Params2.xyz + OverbrightPart(i.color.rgb));
+    if (blendMode < 0.5)
+        return float4(display * vis, vis);
+
+    float litAlpha = saturate(alpha) * vis;
+    return float4(display * litAlpha, litAlpha);
+#else
     float3 albedo = SrgbToLinear(texel.rgb) * i.color.rgb;
 
     // Factors multiply the sampled channels when the texture is bound.
@@ -103,9 +125,11 @@ float4 ps(PsIn i) : SV_Target
 
     float3 shaded = diffuse + specular + ambientSpec + Params2.xyz;
 
+    // Unblended. Its alpha is how much of the layer covers the game there.
     if (blendMode < 0.5)
-        return float4(LinearToSrgb(shaded), 1.0);
+        return float4(LinearToSrgb(shaded) * vis, vis);
 
     float a = saturate(alpha) * vis;
     return float4(LinearToSrgb(shaded) * a, a);
+#endif
 }

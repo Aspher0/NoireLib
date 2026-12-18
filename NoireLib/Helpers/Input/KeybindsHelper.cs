@@ -55,6 +55,13 @@ public static class KeybindsHelper
         return Enum.IsDefined(key) ? key.ToString() : $"VK_{vkCode:X2}";
     }
 
+    /// <summary>Gets the display name for a virtual key in a keyboard layout.</summary>
+    /// <param name="vkCode">Virtual key code.</param>
+    /// <param name="keyboardLayout">Win32 layout handle, or zero for the game's active layout.</param>
+    /// <returns>Localized key name.</returns>
+    public static string GetLocalizedKeyName(int vkCode, nint keyboardLayout = default)
+        => KeyboardLayoutLabels.Name(vkCode, keyboardLayout);
+
     /// <summary>
     /// Formats a hotkey binding into a readable string.
     /// </summary>
@@ -71,7 +78,7 @@ public static class KeybindsHelper
         var parts = FormatModifierParts(binding.Ctrl, binding.Shift, binding.Alt);
 
         if (binding.VkCode != 0)
-            parts.Add(GetKeyName(binding.VkCode));
+            parts.Add(GetLocalizedKeyName(binding.VkCode));
 
         return parts.Count == 0 ? "Unbound" : string.Join(" + ", parts);
     }
@@ -89,7 +96,7 @@ public static class KeybindsHelper
         var keyCode = keysDown.FirstOrDefault(code => !IsModifierKey(code));
 
         if (keyCode != 0)
-            parts.Add(GetKeyName(keyCode));
+            parts.Add(GetLocalizedKeyName(keyCode));
 
         return parts.Count == 0 ? string.Empty : string.Join(" + ", parts);
     }

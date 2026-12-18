@@ -78,6 +78,9 @@ internal sealed class HttpHeaderReadResult
 
     public int Filled { get; set; }
 
+    // The peer closed the connection before sending anything: nothing to answer.
+    public bool Closed { get; set; }
+
     // For a bodyless upgrade these are the peer's first frame, and nothing else reads them.
     public ReadOnlyMemory<byte> Carried => Buffer.AsMemory(BodyStart, Math.Max(0, Filled - BodyStart));
 
@@ -85,7 +88,8 @@ internal sealed class HttpHeaderReadResult
         => new() { Failure = new HttpFailure(status, code, message) };
 }
 
-// A request line, a header block and a body of declared length. No chunked bodies, no pipelining. The one upgrade is a bodyless GET to WebSocket.
+// A request line, a header block and a body of declared length. No chunked bodies, no pipelining: one request at a time per
+// connection, the next read once the answer went out. The one upgrade is a bodyless GET to WebSocket.
 // Every cap is checked before the allocation it bounds.
 internal static class HttpRequestParser
 {
@@ -103,6 +107,9 @@ internal static class HttpRequestParser
                 return HttpHeaderReadResult.Fail(413, NoireRemoteErrorCodes.TooLarge, "The header block is larger than this listener accepts.");
 
             var read = await stream.ReadAsync(buffer.AsMemory(filled, Math.Min(ReadChunk, buffer.Length - filled)), cancellationToken).ConfigureAwait(false);
+
+            if (read <= 0 && filled == 0)
+                return new HttpHeaderReadResult { Closed = true };
 
             if (read <= 0)
                 return HttpHeaderReadResult.Fail(400, NoireRemoteErrorCodes.BadRequest, "The connection closed before a complete request arrived.");

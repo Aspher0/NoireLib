@@ -6,7 +6,7 @@
         <IsRoslynComponent>true</IsRoslynComponent>
         <PlatformTarget>x64</PlatformTarget>
         <Platforms>AnyCPU;x64</Platforms>
-        <Configurations>Debug;Release;PublicRelease</Configurations>
+        <Configurations>Debug;Release;PublicRelease;PluginPublicRelease</Configurations>
         <OutputPath>bin\$(Configuration)\</OutputPath>
     </PropertyGroup>
 
@@ -26,7 +26,7 @@
       <DebugType>none</DebugType>
     </PropertyGroup>
 
-    <PropertyGroup Condition="'$(Configuration)'=='PublicRelease'">
+    <PropertyGroup Condition="'$(Configuration)'=='PublicRelease' or '$(Configuration)'=='PluginPublicRelease'">
       <Optimize>true</Optimize>
       <DebugType>none</DebugType>
     </PropertyGroup>

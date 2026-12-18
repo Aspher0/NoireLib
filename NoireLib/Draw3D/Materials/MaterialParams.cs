@@ -12,6 +12,7 @@ internal struct MaterialData : IEquatable<MaterialData>
     public DepthMode Depth;
     public DepthUnavailableBehavior WhenDepthUnavailable;
     public TranslucentOcclusion? Translucent; // null follows the renderer-wide setting
+    public LightingSource? Lighting;          // null follows Draw3DLighting.Source
     public CullMode Cull;
     public bool Textured;
     public bool UnorderedBatching;
@@ -21,6 +22,8 @@ internal struct MaterialData : IEquatable<MaterialData>
     public Vector4 Params0;
     public Vector4 Params1; // x = DepthFade, y = shapeKind, z = outlineWidth, w = heightFade
     public Vector4 SurfaceParams; // custom pipelines only, arrives as Params2
+    public Vector4 Occlusion;     // arrives as Params3: occluded alpha, tolerance, fade start, fade end
+    public Vector4 OccludedFade;  // arrives as OutlineColor: the hidden part's fade by camera distance, then by depth behind
     public float ProjectionMode; // ground decals: 0 = AllSurfaces, 1 = HighestOnly
     public float OutlineScaleRef; // ground decals: 0 for constant world thickness
     public Vector4 DecalOutlineColor; // ground decals: straight alpha, alpha 0 = decal colour
@@ -54,6 +57,7 @@ internal struct MaterialData : IEquatable<MaterialData>
         data.Depth = material.Depth;
         data.WhenDepthUnavailable = material.WhenDepthUnavailable;
         data.Translucent = material.TranslucentOcclusion;
+        data.Lighting = material.LightingSource;
         data.Cull = domain == MaterialDomain.GroundDecal ? CullMode.Front : material.Cull;
         data.TexSrv = srv;
         data.UnorderedBatching = material.UnorderedBatching || material.Blend == BlendMode.Additive;
@@ -63,6 +67,12 @@ internal struct MaterialData : IEquatable<MaterialData>
         data.Params0 = material.ShapeParams;
         data.Params1 = new Vector4(material.DepthFade, (float)material.Shape, material.OutlineWidth, material.HeightFade);
         data.SurfaceParams = material.SurfaceParams;
+        data.Occlusion = domain == MaterialDomain.GroundDecal
+            ? default
+            : new Vector4(Math.Clamp(material.OccludedAlpha, 0f, 1f), MathF.Max(0f, material.OcclusionTolerance), material.FadeStart, material.FadeEnd);
+        data.OccludedFade = domain == MaterialDomain.GroundDecal
+            ? default
+            : new Vector4(material.OccludedFadeStart, material.OccludedFadeEnd, material.OccludedDepthFadeStart, material.OccludedDepthFadeEnd);
         data.ProjectionMode = (float)material.Projection;
         data.DecalOutlineColor = material.OutlineColor;
         data.CustomPipeline = material.CustomPipeline;
@@ -85,6 +95,7 @@ internal struct MaterialData : IEquatable<MaterialData>
         && Depth == other.Depth
         && WhenDepthUnavailable == other.WhenDepthUnavailable
         && Translucent == other.Translucent
+        && Lighting == other.Lighting
         && Cull == other.Cull
         && Textured == other.Textured
         && UnorderedBatching == other.UnorderedBatching
@@ -94,6 +105,8 @@ internal struct MaterialData : IEquatable<MaterialData>
         && Params0 == other.Params0
         && Params1 == other.Params1
         && SurfaceParams == other.SurfaceParams
+        && Occlusion == other.Occlusion
+        && OccludedFade == other.OccludedFade
         && ProjectionMode == other.ProjectionMode
         && OutlineScaleRef == other.OutlineScaleRef
         && DecalOutlineColor == other.DecalOutlineColor
@@ -103,10 +116,10 @@ internal struct MaterialData : IEquatable<MaterialData>
 
     public readonly override int GetHashCode()
         => HashCode.Combine(
-            (int)Domain | ((int)Blend << 4) | ((int)Depth << 8) | ((int)Cull << 12),
+            (int)Domain | ((int)Blend << 4) | ((int)Depth << 8) | ((int)Cull << 12) | ((Lighting.HasValue ? 1 + (int)Lighting.Value : 0) << 16),
             HashCode.Combine(TexSrv, AuxSrv0, AuxSrv1),
             Params0,
-            HashCode.Combine(Params1, SurfaceParams),
+            HashCode.Combine(Params1, SurfaceParams, Occlusion, OccludedFade),
             ProjectionMode,
             OutlineScaleRef,
             DecalOutlineColor,

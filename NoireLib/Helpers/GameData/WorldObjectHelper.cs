@@ -727,7 +727,8 @@ public static class WorldObjectHelper
                 return variantAliases;
         }
 
-        var aliases = TerritoryHelper.BuildAliases(TerritoryHelper.ReadReal());
+        // A residential district wins over an older row of the same level. Mist's 136 would otherwise hide 339 and its boards.
+        var aliases = TerritoryHelper.BuildAliases(HousingHelper.Districts);
 
         if (aliases.Count > 0)
         {

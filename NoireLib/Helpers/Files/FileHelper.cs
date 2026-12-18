@@ -24,11 +24,20 @@ public static class FileHelper
     {
         if (!NoireService.IsInitialized())
         {
-            NoireLogger.LogError("Cannot get config directory path: NoireLib is not initialized.", "[FileHelper] ");
+            LogMissingConfigDirectory();
             return null;
         }
 
         return NoireService.PluginInterface.GetPluginConfigDirectory();
+    }
+
+    // Work still running after an unload has nowhere to write. Only a call before initialization is a mistake.
+    private static void LogMissingConfigDirectory()
+    {
+        if (NoireService.IsDisposed)
+            NoireLogger.LogDebug("Config directory path asked after NoireLib was disposed.", "[FileHelper] ");
+        else
+            NoireLogger.LogError("Cannot get config directory path: NoireLib is not initialized.", "[FileHelper] ");
     }
 
     /// <summary>
@@ -40,7 +49,7 @@ public static class FileHelper
     {
         if (!NoireService.IsInitialized())
         {
-            NoireLogger.LogError("Cannot get config directory path: NoireLib is not initialized.", "[FileHelper] ");
+            LogMissingConfigDirectory();
             return null;
         }
 

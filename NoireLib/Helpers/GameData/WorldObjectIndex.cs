@@ -29,7 +29,7 @@ internal sealed class WorldObjectIndexFile
 internal sealed class WorldObjectIndex
 {
     // Bump whenever the encoding or the content changes.
-    internal const int SchemaVersion = 1;
+    internal const int SchemaVersion = 2;
 
     // Some cities place interactables in bg.lgb, Tuliyollal's market board among them.
     internal static readonly string[] Files =

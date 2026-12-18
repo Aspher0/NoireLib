@@ -82,8 +82,12 @@ public sealed class DiagnosticsPage : IDisposable
                 "Projects the layer with the centred camera when the game jitters its own.");
             Ui.Toggle("Temporal stabilization", static () => NoireDraw3D.Diagnostics.TemporalStabilization, static v => NoireDraw3D.Diagnostics.TemporalStabilization = v,
                 "Accumulates the layer over frames so occlusion edges against jittered game depth settle.");
+            Ui.Toggle("Measure Game Replay work", static () => NoireDraw3D.Diagnostics.MeasureReplayPerformance, static v => NoireDraw3D.Diagnostics.MeasureReplayPerformance = v,
+                "Collects native capture and replay counters for the local remote snapshot. Timings sample one frame in sixteen.");
             Ui.Toggle("Unbind geometry shader", static () => NoireDraw3D.Diagnostics.UnbindGeometryShader, static v => NoireDraw3D.Diagnostics.UnbindGeometryShader = v,
                 "Unbinds a geometry shader the game left bound while the layer draws.");
+            Ui.Toggle("Cover game alpha", static () => NoireDraw3D.Diagnostics.CoverGameAlpha, static v => NoireDraw3D.Diagnostics.CoverGameAlpha = v,
+                "Scales the present buffer's alpha down under the layer. Off, a glow or a waterfall behind an opaque object shows through it.");
         }
 
         Ui.Gap();
@@ -120,10 +124,11 @@ public sealed class DiagnosticsPage : IDisposable
                 "Constant-buffer uploads in the scene pass. Near the draw count means per-draw uploads. The batched-constants toggle on the Renderer page collapses it to the number of distinct material params.");
             Ui.Value("Visible / culled", $"{s.VisibleItems} / {s.CulledItems}",
                 "Zero visible with content spawned means it is all off screen or invisible.");
+            Ui.Counter("Occluded groups", s.OccludedGroups, "Objects not drawn because the game world fully hides them.");
             Ui.Value("Scene GPU", $"{s.SceneGpuMs:F3} ms");
             Ui.Value("Composite GPU", $"{s.CompositeGpuMs:F3} ms", "Includes the UI mask.");
             Ui.Value("Last pick", $"{s.LastPickMicros} us, {s.LastPickNodes} nodes, {s.LastPickRefined} refined",
-                "Cost of the most recent hit test (hover picks every frame). High while hovering a dense scene = the pick side is the lag.");
+                "Cost of the most recent hit test (hover picks every frame). Nodes counts bounds tested, refined counts exact mesh tests.");
             Ui.Counter("Plate rects", s.ProtectRects);
         }
 
@@ -142,6 +147,9 @@ public sealed class DiagnosticsPage : IDisposable
             Ui.Counter("Snapshot missed", s.OpaqueDepthMissedFrames, "SeeThrough content fell back to the full depth. Stays near 0.");
         }
 
+        Ui.Section("Game lights");
+        Ui.Status(s.GameLighting);
+
         Ui.Section("Frames");
         using (Ui.Form("diag.frames"))
         {
@@ -152,6 +160,7 @@ public sealed class DiagnosticsPage : IDisposable
             Ui.Counter("Skip: no camera", s.FramesSkippedNoCamera, "Loading or title screen.");
             Ui.Counter("Skip: zero size", s.FramesSkippedZeroSize);
             Ui.Counter("Skip: empty", s.FramesSkippedEmpty, "Nothing to draw. Expected while no scene has content.");
+            Ui.Counter("Skip: transparent", s.FramesSkippedTransparent, "Moves while the layer opacity is 0.");
             Ui.Counter("Skip: ui hidden", s.FramesSkippedUiHidden, "Moves when 'Keep 3D layer' is off and the game UI is hidden.");
         }
 

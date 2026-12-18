@@ -43,6 +43,13 @@
     <DebugType>none</DebugType>
   </PropertyGroup>
 
+  <!-- The demo browser's pure pieces, tested here: the EasyList fallback and the title bar's bitmaps. -->
+  <ItemGroup>
+    <Compile Include="..\NoireDraw3DDemoPlugin\Browser\Host\Shields\AdBlockFilter.cs" Link="Browser\Demo\AdBlockFilter.cs" />
+    <Compile Include="..\NoireDraw3DDemoPlugin\Remote\*.cs" Link="Remote\Demo\%(Filename)%(Extension)" />
+    <Compile Include="..\NoireDraw3DDemoPlugin\Browser\BrowserTitleBarArt.cs" Link="Browser\Demo\BrowserTitleBarArt.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\NoireLib\NoireLib.csproj" />
     <ProjectReference Include="..\NoireLib.SourceGenerators\NoireLib.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
@@ -84,6 +91,11 @@
             <Private>True</Private>
         </Reference>
 
+        <Reference Include="TerraFX.Interop.Windows">
+            <HintPath>$(DalamudPath)TerraFX.Interop.Windows.dll</HintPath>
+            <Private>True</Private>
+        </Reference>
+
         <Reference Include="Lumina.Excel">
             <HintPath>$(DalamudPath)Lumina.Excel.dll</HintPath>
             <Private>True</Private>
@@ -114,6 +126,7 @@
       <PackageReference Update="DotNet.ReproducibleBuilds" Version="2.0.5" />
     </ItemGroup>
 
-    <ItemGroup>
+    <ItemGroup Condition="'$(NoireExcludeAutomation)' == 'true' or '$(Configuration)' == 'PublicRelease' or '$(Configuration)' == 'PluginPublicRelease'">
+      <Compile Remove="Automation\**" />
     </ItemGroup>
 </Project>

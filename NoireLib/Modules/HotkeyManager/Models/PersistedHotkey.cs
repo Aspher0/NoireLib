@@ -61,6 +61,9 @@ public sealed class PersistedHotkey
     /// </summary>
     public bool BlockWhenTextInputActive { get; set; } = true;
 
+    /// <summary>Whether this hotkey is blocked by ImGui text input.</summary>
+    public bool BlockWhenImGuiTextInputActive { get; set; }
+
     /// <summary>
     /// Whether the hotkey requires the game window to be focused. See <see cref="HotkeyEntry.RequireGameFocus"/>.
     /// </summary>
@@ -88,6 +91,7 @@ public sealed class PersistedHotkey
         RepeatDelayMax = entry.RepeatDelayMax,
         UseRandomRepeatDelay = entry.UseRandomRepeatDelay,
         BlockWhenTextInputActive = entry.BlockWhenTextInputActive,
+        BlockWhenImGuiTextInputActive = entry.BlockWhenImGuiTextInputActive,
         RequireGameFocus = entry.RequireGameFocus,
         BlockGameInput = entry.BlockGameInput,
     };
@@ -109,6 +113,7 @@ public sealed class PersistedHotkey
         entry.RepeatDelayMax = RepeatDelayMax;
         entry.UseRandomRepeatDelay = UseRandomRepeatDelay;
         entry.BlockWhenTextInputActive = BlockWhenTextInputActive;
+        entry.BlockWhenImGuiTextInputActive = BlockWhenImGuiTextInputActive;
         entry.RequireGameFocus = RequireGameFocus;
         entry.BlockGameInput = BlockGameInput;
     }

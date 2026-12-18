@@ -12,6 +12,8 @@
         <Use_DalamudPackager>true</Use_DalamudPackager>
         <IsPackable>false</IsPackable>
         <OutputPath>bin\$(Configuration)\</OutputPath>
+        <!-- Browser/Host is the browser app's own executable project, built and copied below, never compiled in here. -->
+        <DefaultItemExcludes>$(DefaultItemExcludes);Browser/Host/**</DefaultItemExcludes>
     </PropertyGroup>
     
     <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -22,8 +24,32 @@
       <DebugType>none</DebugType>
     </PropertyGroup>
 
+    <PropertyGroup Condition="'$(Configuration)' == 'Debug' and '$(NoireDraw3DDemoShaderPackPath)' != '' and Exists('$(NoireDraw3DDemoShaderPackPath)')">
+        <DefineConstants>$(DefineConstants);NOIRE_DRAW3D_DEMO_SHADER_PACK</DefineConstants>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    </PropertyGroup>
+
+    <ItemGroup Condition="'$(Configuration)' == 'Debug' and '$(NoireDraw3DDemoShaderPackPath)' != '' and Exists('$(NoireDraw3DDemoShaderPackPath)')">
+        <EmbeddedResource Include="$(NoireDraw3DDemoShaderPackPath)" LogicalName="NoireDraw3DDemoPlugin.Shaders.DemoShaderPack" />
+        <Compile Include="..\NoireLib\Draw3D\Core\ShaderCompiler.Inputs.cs" Link="Shaders\ShaderCompiler.Inputs.cs" />
+        <Compile Include="..\NoireLib\Draw3D\Core\ShaderSourceFiles.cs" Link="Shaders\ShaderSourceFiles.cs" />
+    </ItemGroup>
+
     <ItemGroup>
         <ProjectReference Include="..\NoireLib.SourceGenerators\NoireLib.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
         <ProjectReference Include="..\NoireLib\NoireLib.csproj" />
+        <ProjectReference Include="Browser\Host\NoireBrowser.csproj" OutputItemType="_DemoBrowserHostOutput" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" />
     </ItemGroup>
+
+    <!-- The browser app (NoireBrowser.exe, built on NoireLib.BrowserHost) and its Chromium runtime ship next to the plugin, under NoireBrowser. -->
+    <Target Name="CopyBrowserHost" AfterTargets="Build" BeforeTargets="PackageNoireDraw3DDemo">
+        <PropertyGroup>
+            <_DemoBrowserBin>@(_DemoBrowserHostOutput->'%(RootDir)%(Directory)')</_DemoBrowserBin>
+        </PropertyGroup>
+        <Error Condition="'$(_DemoBrowserBin)' == '' or !Exists('$(_DemoBrowserBin)NoireBrowser.exe')" Text="The browser host output is missing." />
+        <ItemGroup>
+            <BrowserHostFiles Include="$(_DemoBrowserBin)**\*" Exclude="$(_DemoBrowserBin)**\*.pdb" />
+        </ItemGroup>
+        <Copy SourceFiles="@(BrowserHostFiles)" DestinationFiles="@(BrowserHostFiles->'$(OutDir)NoireBrowser\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+    </Target>
 </Project>

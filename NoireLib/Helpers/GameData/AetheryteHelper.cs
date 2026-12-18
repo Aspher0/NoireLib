@@ -104,6 +104,31 @@ public static class AetheryteHelper
         }, string.Empty) ?? string.Empty;
     }
 
+    /// <summary>
+    /// Reads the PopRanges a teleport to an aetheryte, or an aethernet hop to a shard, lands on: the instance ids its row names in
+    /// its <c>Level</c> column, each a PopRange placed in the row's territory around the crystal. The body lands at a PopRange's
+    /// centre or at one of the spawn offsets it holds.
+    /// </summary>
+    /// <param name="aetheryteId">The Aetheryte row id.</param>
+    /// <returns>The PopRange instance ids, empty when the row names none or does not resolve.</returns>
+    public static IReadOnlyList<uint> ReadArrivalPopRanges(uint aetheryteId)
+    {
+        return SafeExecutor.ExecuteSafely(() =>
+        {
+            if (aetheryteId == 0 || !ExcelSheetHelper.TryGetRow<Aetheryte>(aetheryteId, out var row) || row is not { } aetheryte)
+                return (IReadOnlyList<uint>)[];
+
+            var ids = new List<uint>();
+            foreach (var level in aetheryte.Level)
+            {
+                if (level.RowId != 0)
+                    ids.Add(level.RowId);
+            }
+
+            return ids;
+        }, []) ?? [];
+    }
+
     /// <summary>Whether an Aetheryte row is an estate hall: flagged not-an-aetheryte and in no aethernet group.</summary>
     /// <param name="row">The Aetheryte sheet row.</param>
     /// <returns>True when the row is an estate hall.</returns>

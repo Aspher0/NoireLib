@@ -14,6 +14,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using System.Text;
+using System.Threading;
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
 
@@ -41,16 +42,44 @@ public static unsafe partial class NoireDraw3D
     private static StateGuard? stateGuard;
     private static StateCache? stateCache;
     private static ShaderLibrary? shaderLibrary;
+    private static OcclusionCuller? occlusionCuller;
+    private static GazeProbe? gazeProbe;
 
     private static Core.GBufferInject? gbufferInject;
 
+    // The opaque replayed meshes the game's ambient occlusion sees, and the merge that hands them to it.
+    private static Core.GBufferInject? aoInject;
+    private static Core.GameAoMerge? aoMerge;
+
+    // Draw3D's lights, drawn by the game's own light shader.
+    private static Core.GameLightInject? lightInject;
+
+    // Which game draws are characters, and the game's world near the shadowed lights, for the lights' shadows.
+    private static Core.GameCharacterShaders? characterShaders;
+    private static Core.GameShadowWorld? shadowWorld;
+
+    // The game's lights as the last gamelight command found them.
+    private static readonly Core.GameLightCensus LightCensus = new();
+    private static readonly List<Vector4> ShadowedLightScratch = new();
+
     private static Core.ShadowInject? shadowInject;
+    private static ShadowCacheRefresh? shadowCacheRefresh;
+
+    // This frame's and last frame's casters, as world spheres and one hash over every caster's mesh and transform.
+    private static List<Vector4> castersNow = new();
+    private static List<Vector4> castersLast = new();
+    private static readonly List<Vector4> CasterChangeScratch = new();
+    private static int casterHashNow;
+    private static int casterHashLast;
 
     private static int gbufferIdleFrames;
 
     private static int shadowIdleFrames;
 
     private const int GBufferIdleFramesBeforeOff = 3;
+
+    // Frames in a row a game-lit object may wait for its light before it shows in Draw3D's own.
+    private const int GameLitHoldFrames = 30;
     private static ScenePass? scenePass;
     private static Compositor? compositor;
     private static TemporalResolver? temporalResolver;
@@ -70,7 +99,9 @@ public static unsafe partial class NoireDraw3D
 
     // The scene depth as the opaque pass left it, before water and translucent passes write their surfaces.
     private static OpaqueDepthSnapshot? opaqueDepth;
-    private static TranslucentOcclusion translucentOcclusion = TranslucentOcclusion.SeeThrough;
+    private static OpaqueDepthSnapshot? waterDepth;
+    private static bool frameWaterDepthUsable;
+    private static TranslucentOcclusion translucentOcclusion = TranslucentOcclusion.SeeThroughWater;
     private static int opaqueDepthKeepAlive;
     private static bool frameOpaqueDepthUsable;
     // Kept this long without see-through content: content that blinks never misses a snapshot.
@@ -97,6 +128,25 @@ public static unsafe partial class NoireDraw3D
     // This frame's snapshot, 0 when the frame had none.
     internal static nint OpaqueDepthTextureForDiagnostics => frameOpaqueDepthUsable && opaqueDepth != null ? opaqueDepth.Texture : 0;
     private static CameraConstantCapture? cameraCapture;
+    private static CameraFrameTrace? cameraFrameTrace;
+
+    // Route A: the game's lighting draws, captured each frame and replayed over a G-buffer of ours.
+    private static GameShaderIdentity? shaderIdentity;
+    private static GameDrawCapture? lightingCapture;
+    private static RouteAReplay? routeAReplay;
+    private static volatile bool gameLightWanted;
+    private static int gameLightIdleFrames;
+    private static bool lightingPrewarmRequestedLastPresent;
+    private static long gameLitFallbackFrames;
+    private static bool gameLitMissedThisFrame;
+    private static int gameLitMissStreak;
+    private static int gbufferMissStreak;
+    private static string? loggedReplayOutcome;
+    private static DecalInject? decalInject;
+    private static GBufferSnapshot? gbufferSnapshot;
+    private static volatile bool decalReplayWanted;
+    private static int decalReplayIdleFrames;
+    private static long presentCounter;
     private static DepthProbe? depthProbe;
     private static bool stencilDebug;
     private static DateTime lastStencilLog = DateTime.MinValue;
@@ -129,6 +179,12 @@ public static unsafe partial class NoireDraw3D
 
     // Iterated outside the lock. Callbacks may add or drop a scene or view mid-loop.
     private static readonly List<Scene3D> SceneScratch = new();
+    private static readonly List<Scene3D> CasterSceneScratch = new();
+    private static readonly List<ShadowCasterRoster.Candidate> ShadowCasterScratch = new();
+    private static readonly HashSet<SceneNode> ShadowPoseRoots = new();
+    private static (int Considered, int Queued) retainedShadowWork;
+    private static (int Considered, int Queued) lastRetainedShadowWork;
+    private static readonly List<Scene3D> LightingSceneScratch = new();
     private static readonly List<RenderView> ViewScratch = new();
     private static readonly Vector4[] ProtectRects = new Vector4[128];
     private static readonly float[] ProtectFactors = new float[128];
@@ -197,8 +253,8 @@ public static unsafe partial class NoireDraw3D
     private static bool enabled = true;
 
     /// <summary>
-    /// Gets or sets whether water and surfaces drawn after the game's opaque pass hide Draw3D content. SeeThrough by default.
-    /// Materials and shape styles override it.
+    /// Gets or sets whether water and surfaces drawn after the game's opaque pass hide Draw3D content. SeeThroughWater
+    /// by default. Materials and shape styles override it.
     /// </summary>
     public static TranslucentOcclusion TranslucentOcclusion
     {
@@ -214,6 +270,9 @@ public static unsafe partial class NoireDraw3D
 
     /// <summary>Gets or sets the end-of-frame game stencil value marking characters, for cutting them out of ground decals. 0 disables it.</summary>
     public static uint CharacterStencilValue { get; set; } = 0x08;
+
+    /// <summary>Gets or sets the stencil bits the game sets on water. 0 turns <see cref="TranslucentOcclusion.SeeThroughWater"/> into <see cref="TranslucentOcclusion.Occlude"/>.</summary>
+    public static uint WaterStencilBits { get; set; } = 0x40;
 
     /// <summary>
     /// Gets or sets the elevation band in world units below a column's highest collision surface that
@@ -273,7 +332,19 @@ public static unsafe partial class NoireDraw3D
             return;
 
         tap.OpaqueDepthSnapshotter ??= TakeOpaqueDepth;
+        tap.WaterDepthSnapshotter ??= TakeWaterDepth;
         tap.OpaqueDepthEnabled = true;
+    }
+
+    // Render thread, from inside the tap, as the water pass ends.
+    private static bool TakeWaterDepth(nint sceneDepthTexture)
+    {
+        var device = renderDevice;
+        if (disposed || device == null)
+            return false;
+
+        waterDepth ??= new OpaqueDepthSnapshot();
+        return waterDepth.Take(device, sceneDepthTexture);
     }
 
     // Render thread, from inside the tap, between two of the game's passes.
@@ -347,6 +418,22 @@ public static unsafe partial class NoireDraw3D
 
     /// <summary>Gets what <see cref="DrawGameLit(Scene.SceneNode)"/> writes into the game's G-buffer.</summary>
     public static Draw3DGameLit GameLit { get; } = new();
+
+    /// <summary>
+    /// Gets or sets which Draw3D lights keep their shadow each frame: every light that asks for one (the default), or
+    /// only those the game's own rule for its lamps would keep.
+    /// </summary>
+    public static LightShadowRule LightShadowRule { get; set; } = LightShadowRule.EveryLight;
+
+    // The player's position, or the camera's without a player, and the game's ShadowLightValidType: read on the
+    // framework thread for the present-time light pass.
+    private sealed record ShadowViewer(Vector3 Position, int CharacterLamps);
+
+    private static volatile ShadowViewer? shadowViewer;
+
+    // The framework thread's share of the light and shadow work last frame: viewer, character spheres, collision, the
+    // shadow cache refresh and the world's walk.
+    private static volatile float frameworkLightMs;
 
     /// <summary>Reads every channel of the game's G-buffer at one screen point. Needs a <c>/noire3d rtlog</c> capture first.</summary>
     /// <param name="screenPosition">Where to sample, in display pixels.</param>
@@ -437,14 +524,33 @@ public static unsafe partial class NoireDraw3D
         return view;
     }
 
-    /// <summary>Registers a custom pipeline. Its HLSL may include <c>Common.hlsli</c> and exposes <c>vs</c> and <c>ps</c>.</summary>
+    /// <summary>
+    /// Registers or replaces a custom pipeline, compiling it now. Its HLSL may include <c>Common.hlsli</c> and exposes
+    /// <c>vs</c> and <c>ps</c>. Thread-safe.
+    /// </summary>
     /// <param name="name">The pipeline name materials reference.</param>
     /// <param name="hlslSource">The full HLSL source.</param>
-    /// <returns>Whether it compiled. A compile error is logged.</returns>
-    public static bool RegisterPipeline(string name, string hlslSource)
+    /// <param name="instancing">
+    /// Whether the source has a variant under <c>#ifdef INSTANCED</c> reading the world from <c>IWORLD0-3</c> and the
+    /// tint from <c>ICOLOR</c>, which lets draws sharing a mesh and material batch into one call.
+    /// </param>
+    /// <returns>Whether it compiled. A compile error is logged and materials referencing the name draw nothing.</returns>
+    public static bool RegisterPipeline(string name, string hlslSource, bool instancing = false)
     {
         EnsureInitialized();
-        return shaderLibrary?.RegisterCustom(name, hlslSource) ?? false;
+
+        ShaderLibrary library;
+        RenderDevice? device;
+        lock (InitLock)
+        {
+            if (disposed)
+                return false;
+
+            library = shaderLibrary ??= new ShaderLibrary();
+            device = renderDevice ??= RenderDevice.TryCreate();
+        }
+
+        return library.RegisterCustom(device, name, hlslSource, instancing);
     }
 
     /// <summary>
@@ -487,35 +593,101 @@ public static unsafe partial class NoireDraw3D
         PickHit[] result;
         lock (Scene3D.GraphLock)
         {
+            GatherPickCandidates(origin, direction, float.PositiveInfinity, ref nodes);
+
             var hits = pickScratch;
             hits.Clear();
-            lock (Scenes)
+            foreach (var candidate in pickCandidates)
             {
-                foreach (var scene in Scenes)
-                {
-                    if (!scene.Visible)
-                        continue;
-
-                    foreach (var root in scene.Roots)
-                        PickNode(root, origin, direction, groundSurface, hits, ref nodes, ref refined);
-                }
+                if (TryResolvePickCandidate(in candidate, origin, direction, groundSurface, ref refined, out var hit))
+                    hits.Add(hit);
             }
 
+            pickCandidates.Clear();
             hits.Sort(static (a, b) => a.Distance.CompareTo(b.Distance));
             result = hits.Count == 0 ? Array.Empty<PickHit>() : hits.ToArray();
+            hits.Clear();
         }
 
-        if (renderStats is { } s)
-        {
-            s.PickMicros = (int)((Stopwatch.GetTimestamp() - t0) * 1_000_000 / Stopwatch.Frequency);
-            s.PickNodes = nodes;
-            s.PickRefined = refined;
-        }
-
+        RecordPick(t0, nodes, refined);
         return result;
     }
 
+    /// <summary>
+    /// Finds the nearest scene node under a screen position using last frame's camera, testing candidates nearest
+    /// first and stopping at the first confirmed hit nothing nearer can beat. Allocates nothing.
+    /// </summary>
+    /// <param name="screenPx">The screen position in pixels.</param>
+    /// <param name="hit">The nearest accepted hit.</param>
+    /// <param name="filter">Nodes to consider, null for all. Called under the scene graph lock, before any exact test.</param>
+    /// <param name="maxDistance">The furthest hit accepted, in world units along the ray.</param>
+    /// <returns>False when nothing accepted is hit, <see cref="PickInputGate"/> claims input or no frame has rendered.</returns>
+    public static bool TryPickNearest(Vector2 screenPx, out PickHit hit, Func<SceneNode, bool>? filter = null, float maxDistance = float.PositiveInfinity)
+    {
+        hit = default;
+        if (!lastFrameValid || (PickInputGate != null && !PickInputGate()))
+            return false;
+
+        var frame = lastFrame;
+        if (!frame.TryScreenToRay(screenPx, out var origin, out var direction))
+            return false;
+
+        Vector3? groundSurface = null;
+        if (NoireService.IsInitialized() && NoireService.GameGui.ScreenToWorld(screenPx, out var gw))
+            groundSurface = gw;
+
+        var t0 = Stopwatch.GetTimestamp();
+        var nodes = 0;
+        var refined = 0;
+        var found = false;
+        lock (Scene3D.GraphLock)
+        {
+            try
+            {
+                GatherPickCandidates(origin, direction, maxDistance, ref nodes);
+                pickCandidates.Sort(static (a, b) => a.Entry.CompareTo(b.Entry));
+
+                foreach (var candidate in pickCandidates)
+                {
+                    // Every hit inside a candidate lies at or past its sphere entry.
+                    if (found && candidate.Entry > hit.Distance)
+                        break;
+
+                    if (filter != null && !filter(candidate.Node))
+                        continue;
+
+                    if (!TryResolvePickCandidate(in candidate, origin, direction, groundSurface, ref refined, out var resolved)
+                        || resolved.Distance > maxDistance
+                        || (found && resolved.Distance >= hit.Distance))
+                        continue;
+
+                    hit = resolved;
+                    found = true;
+                }
+            }
+            finally
+            {
+                pickCandidates.Clear();
+            }
+        }
+
+        RecordPick(t0, nodes, refined);
+        return found;
+    }
+
+    private static void RecordPick(long startTimestamp, int nodes, int refined)
+    {
+        if (renderStats is not { } s)
+            return;
+
+        s.PickMicros = (int)((Stopwatch.GetTimestamp() - startTimestamp) * 1_000_000 / Stopwatch.Frequency);
+        s.PickNodes = nodes;
+        s.PickRefined = refined;
+    }
+
+    // Guarded by Scene3D.GraphLock.
     private static readonly List<PickHit> pickScratch = new(16);
+    private static readonly List<PickCandidate> pickCandidates = new(64);
 
     /// <summary>The world point of the nearest rendered surface at a pixel, collision or not. Render or draw thread.</summary>
     /// <param name="screenPx">The screen position, in framebuffer pixels.</param>
@@ -694,6 +866,7 @@ public static unsafe partial class NoireDraw3D
             }
 
             disposed = true;
+            Volatile.Write(ref cameraFrameTrace, null);
 
             // No new frames first.
             NoireService.PluginInterface.UiBuilder.Draw -= OnDraw;
@@ -739,10 +912,29 @@ public static unsafe partial class NoireDraw3D
             temporalResolver = null;
             shaderLibrary?.Dispose();
             shaderLibrary = null;
+            occlusionCuller?.Dispose();
+            occlusionCuller = null;
+            gazeProbe?.Dispose();
+            gazeProbe = null;
             gbufferInject?.Dispose();
             gbufferInject = null;
+            aoInject?.Dispose();
+            aoInject = null;
+            aoMerge?.Dispose();
+            aoMerge = null;
+            lightInject?.Dispose();
+            lightInject = null;
+            shadowWorld?.Dispose();
+            shadowWorld = null;
+            characterShaders = null;
             shadowInject?.Dispose();
             shadowInject = null;
+            retainedShadowWork = default;
+            lastRetainedShadowWork = default;
+            shadowCacheRefresh = null;
+            castersNow.Clear();
+            castersLast.Clear();
+            casterHashNow = casterHashLast = 0;
             stateCache?.Dispose();
             stateCache = null;
             sceneRt?.Dispose();
@@ -774,8 +966,25 @@ public static unsafe partial class NoireDraw3D
             cameraCapture = null;
             renderTargetTap?.Dispose();
             renderTargetTap = null;
+            injectionInitialized = false;
+            injectedSinceLastPresent = false;
+            routeAReplay?.Dispose();
+            routeAReplay = null;
+            decalInject?.Dispose();
+            decalInject = null;
+            gbufferSnapshot?.Dispose();
+            gbufferSnapshot = null;
+            decalReplayWanted = false;
+            lightingCapture?.Dispose();
+            lightingCapture = null;
+            shaderIdentity = null;
+            gameLightWanted = false;
+            gameLightIdleFrames = 0;
+            lightingPrewarmRequestedLastPresent = false;
             opaqueDepth?.Dispose();
             opaqueDepth = null;
+            waterDepth?.Dispose();
+            waterDepth = null;
             opaqueDepthKeepAlive = 0;
             depthProbe?.Dispose();
             depthProbe = null;
@@ -826,22 +1035,50 @@ public static unsafe partial class NoireDraw3D
         if (!enabled)
         {
             stats.FramesSkippedDisabled++;
+            renderTargetTap?.CancelShadowProbe("renderer disabled");
+            if (renderTargetTap is { } idleTap)
+            {
+                try
+                {
+                    idleTap.SetLightingPrewarm(null);
+                    if (idleTap.LightingCaptureEnabled)
+                        StopGameLightingCapture(idleTap);
+                }
+                catch (Exception ex)
+                {
+                    NoireLogger.LogError(ex, "Draw3D: could not stop game-light capture after disabling the renderer.", "[Draw3D] ");
+                }
+            }
+
             return;
         }
 
         if (!deviceObjectsReady)
         {
             stats.FramesSkippedInitPending++;
+            renderTargetTap?.CancelShadowProbe("device objects are not ready");
             return;
         }
 
+        var trace = Volatile.Read(ref cameraFrameTrace);
+        var displayedPresent = presentCounter;
+        var completedBoundary = false;
         try
         {
-            PresentTimeFrame(stats);
+            PresentTimeFrame(stats, trace, ref completedBoundary);
         }
         catch (Exception ex)
         {
+            renderTargetTap?.CancelShadowProbe("render pass failed");
             HandlePassFailure(ex);
+        }
+        finally
+        {
+            if (trace is { IsOpen: true } && completedBoundary)
+                trace.Complete(displayedPresent, Stopwatch.GetTimestamp(), cameraCapture?.CompletedMainPassUpload ?? default,
+                    preUiTargetConfirmed: renderTargetTap is { PreUiCallbackSucceeded: true });
+            if (completedBoundary && Diagnostics.MeasureReplayPerformance)
+                lightingCapture?.PublishCompletedReplayFrame();
         }
     }
 
@@ -863,9 +1100,30 @@ public static unsafe partial class NoireDraw3D
         }
     }
 
-    private readonly record struct SceneRenderResult(bool HasContent, int RectCount);
+    internal static void ArmCameraFrameTrace() => Volatile.Write(ref cameraFrameTrace, new CameraFrameTrace(Stopwatch.GetTimestamp()));
 
-    private static void PresentTimeFrame(RenderStats stats)
+    internal static string GetCameraFrameTrace() => Volatile.Read(ref cameraFrameTrace)?.Format(Stopwatch.GetTimestamp()) ?? string.Empty;
+
+    private static void NoteCameraComposite(CameraFrameTrace? trace, long present, in SceneRenderResult result)
+    {
+        if (result.Camera.Path != CameraTracePath.None && trace is { IsOpen: true })
+            trace.NoteComposite(present, result.Camera, Stopwatch.GetTimestamp(), result.Startup);
+    }
+
+    private readonly record struct SceneRenderResult(bool HasContent, int RectCount, CameraTraceComposite Camera, CameraStartupAttempt? Startup = null);
+
+    internal enum PresentAction : byte
+    {
+        AlreadyRendered,
+        OffscreenOnly,
+        Composite,
+    }
+
+    internal static PresentAction GetPresentAction(Draw3DLayering mode, bool injected)
+        => injected ? PresentAction.AlreadyRendered
+            : mode == Draw3DLayering.OverEverything ? PresentAction.Composite : PresentAction.OffscreenOnly;
+
+    private static void PresentTimeFrame(RenderStats stats, CameraFrameTrace? trace, ref bool completedBoundary)
     {
         RenderDevice device;
         try
@@ -875,24 +1133,43 @@ public static unsafe partial class NoireDraw3D
         catch (InvalidOperationException)
         {
             stats.FramesSkippedNoDevice++;
+            renderTargetTap?.CancelShadowProbe("device unavailable");
             return;
         }
 
         if (!GameRenderSources.TryGetBackBuffer(out var backBuffer))
         {
             stats.FramesSkippedZeroSize++;
+            renderTargetTap?.CancelShadowProbe("backbuffer unavailable");
             return;
         }
 
-        // The render-thread hook needs a device.
-        if (NeedsInjectionPoint && !injectionInitialized)
+        if (!injectionInitialized)
         {
             injectionInitialized = true;
+            if (NeedsInjectionPoint)
+                ApplyInjectionState();
+        }
+        else if (NeedsInjectionPoint && renderTargetTap is { InjectionEnabled: false })
+        {
             ApplyInjectionState();
         }
 
+        var wantsPrewarm = Diagnostics.GameLighting;
+        if (wantsPrewarm && !lightingPrewarmRequestedLastPresent && renderTargetTap == null)
+            EnsureRenderTargetTap();
+        lightingPrewarmRequestedLastPresent = wantsPrewarm;
+        renderTargetTap?.SetLightingPrewarm(wantsPrewarm ? PrewarmGameLighting : null);
+
+        // Queued before the frame boundary moves the queue to the frame the render thread draws next.
+        presentCounter++;
+        EnqueuePresentTimeWork();
+
         // Must run every present, UI hidden or not, or injection stalls.
         renderTargetTap?.OnPresent((nint)backBuffer.Texture);
+        completedBoundary = true;
+
+        UpdateGameLighting();
 
         SyncOpaqueDepthSnapshot();
 
@@ -910,15 +1187,14 @@ public static unsafe partial class NoireDraw3D
             shadowInject?.Clear();
         }
 
-        // InjectComposite already composited under the native UI.
-        if (injectedSinceLastPresent)
-        {
-            injectedSinceLastPresent = false;
+        var action = GetPresentAction(layering, injectedSinceLastPresent);
+        injectedSinceLastPresent = false;
+        if (action == PresentAction.AlreadyRendered)
             return;
-        }
 
         Matrix4x4? presentGpuVp = null;
-        if (cameraCapture != null && cameraCapture.TryGetCommitted(presentTimePath: true, out var presentCaptured))
+        CameraUploadStamp presentUpload = default;
+        if (cameraCapture != null && cameraCapture.TryGetCommitted(presentTimePath: true, out var presentCaptured, out presentUpload))
             presentGpuVp = presentCaptured;
 
         var ctx = device.Context;
@@ -927,10 +1203,20 @@ public static unsafe partial class NoireDraw3D
         stateGuard!.Capture(ctx);
         try
         {
-            var result = RenderMainScene(device, ctx, in backBuffer, stats, cameraOverride: null, presentGpuVp, insideFrame: false);
+            var result = RenderMainScene(device, ctx, in backBuffer, stats, cameraOverride: null, presentGpuVp, presentUpload, trace, insideFrame: false);
             if (result.HasContent)
             {
-                CompositeOverBackbuffer(device, ctx, in backBuffer, result.RectCount);
+                if (action == PresentAction.Composite)
+                {
+                    CompositeOverBackbuffer(device, ctx, in backBuffer, in result, trace);
+                }
+                else
+                {
+                    // A late blit would paint over the HUD without a mask.
+                    stats.FramesMissedPreUi++;
+                    temporalResolver?.Reset();
+                }
+
                 stats.EndGpuTiming(ctx);
                 passFailStreak = 0;
                 passFaultLogged = false;
@@ -945,8 +1231,12 @@ public static unsafe partial class NoireDraw3D
     }
 
     // insideFrame: composited at the injection point, before the frame boundary. Otherwise at present time, after it.
-    private static SceneRenderResult RenderMainScene(RenderDevice device, ID3D11DeviceContext* ctx, in GameRenderSources.BackBufferInfo backBuffer, RenderStats stats, GameRenderSources.CameraData? cameraOverride, Matrix4x4? gpuViewProj, bool insideFrame)
+    private static SceneRenderResult RenderMainScene(RenderDevice device, ID3D11DeviceContext* ctx, in GameRenderSources.BackBufferInfo backBuffer, RenderStats stats, GameRenderSources.CameraData? cameraOverride, Matrix4x4? gpuViewProj, CameraUploadStamp upload, CameraFrameTrace? trace, bool insideFrame, StateGuard? preUiGuard = null)
     {
+        var traceStarted = trace is { IsOpen: true } ? Stopwatch.GetTimestamp() : 0;
+        var startup = traceStarted == 0 ? null : trace!.BeginStartupAttempt(insideFrame ? presentCounter : presentCounter - 1,
+            traceStarted, insideFrame ? CameraTracePath.PreUi : CameraTracePath.Present);
+        using var shaderTiming = new CameraStartupShaderScope(startup);
         frameOpaqueDepthUsable = false;
 
         // Dalamud's hide flags stay held so the draw callback keeps firing.
@@ -974,6 +1264,8 @@ public static unsafe partial class NoireDraw3D
         Matrix4x4 camView = Matrix4x4.Identity, camProj = Matrix4x4.Identity, viewProj;
         var usedFallback = false;
         var usedGpuCamera = false;
+        var cameraRejected = false;
+        var removedJitter = Vector2.Zero;
         if (cam.HasRenderCamera)
         {
             camView = cam.View;
@@ -987,7 +1279,6 @@ public static unsafe partial class NoireDraw3D
                 stats.ControlCameraFrames++;
 
             // Composited after the game's TAA resolve.
-            var removedJitter = Vector2.Zero;
             if (usedGpuCamera && Diagnostics.RemoveTemporalJitter)
             {
                 var centred = Core.CameraConstantCapture.RemoveTemporalJitter(in viewProj, out removedJitter);
@@ -998,6 +1289,7 @@ public static unsafe partial class NoireDraw3D
                     || MathF.Abs(removedJitter.X) > maxJitter || MathF.Abs(removedJitter.Y) > maxJitter)
                 {
                     stats.CameraRejectedAtUse++;
+                    cameraRejected = true;
                     usedGpuCamera = false;
                     removedJitter = Vector2.Zero;
                     viewProj = fallbackViewProj;
@@ -1048,8 +1340,15 @@ public static unsafe partial class NoireDraw3D
         sceneStencil ??= new SceneStencil();
         sceneStencil.Update(device);
 
-        if (stencilDebug)
-            ProbeStencilGrid(device, in backBuffer);
+        // Updating the depth views only uses the device. Guard the context before the first probe or callback.
+        var cameraOnly = preUiGuard != null && !NeedsPreUiContext(Scenes, Views, im, renderTargetTap, trace, usedGpuCamera, OnRenderOverlay);
+        if (!cameraOnly)
+        {
+            preUiGuard?.Capture(ctx);
+            if (stencilDebug)
+                ProbeStencilGrid(device, in backBuffer);
+        }
+
         var hasDepth = depthSrvOk && cam.HasRenderCamera;
         var depthMap = hasDepth
             ? DepthCalibration.AnalyticMap(near, cam.FarPlane, cam.StandardZ, cam.FiniteFarPlane)
@@ -1061,6 +1360,8 @@ public static unsafe partial class NoireDraw3D
         // Only a copy of this frame's own depth texture. A stale one would occlude against last frame's camera.
         frameOpaqueDepthUsable = hasDepth && opaqueDepth is { Srv: not null } od && renderTargetTap != null
             && renderTargetTap.HasOpaqueDepth(afterFrameBoundary: !insideFrame) && od.Source == sceneDepth.Texture;
+        frameWaterDepthUsable = frameOpaqueDepthUsable && waterDepth is { Srv: not null } wd
+            && renderTargetTap!.HasWaterDepth(afterFrameBoundary: !insideFrame) && wd.Source == sceneDepth.Texture;
 
         var eye = cam.HasRenderCamera ? cam.Origin : UnprojectEye(invViewProj);
         var reversedZ = !cam.HasRenderCamera || !cam.StandardZ;
@@ -1077,6 +1378,17 @@ public static unsafe partial class NoireDraw3D
         lastCameraData = cam;
         if (usedGpuCamera)
             stats.GpuCameraFrames++;
+
+        // Screen rays and depth reads use the latest camera even before the first scene submission.
+        if (cameraOnly)
+        {
+            lock (Scenes)
+                SceneScratch.Clear();
+            lock (Views)
+                ViewScratch.Clear();
+            stats.FramesSkippedEmpty++;
+            return default;
+        }
 
         // Render-thread callbacks run first so their mutations land this frame.
         var scenes = SceneScratch;
@@ -1139,8 +1451,23 @@ public static unsafe partial class NoireDraw3D
             return default;
         }
 
+        // A fully transparent layer shows nothing. Render views draw to their own textures and still run.
+        if (LayerOpacity <= 0f && !anyView)
+        {
+            im!.Discard();
+            stats.FramesSkippedTransparent++;
+            return default;
+        }
+
+        startup?.Advance(CameraStartupPhase.Targets);
         stateCache ??= new StateCache();
-        shaderLibrary ??= new ShaderLibrary();
+        if (shaderLibrary == null)
+        {
+            // RegisterPipeline creates it from any thread.
+            lock (InitLock)
+                shaderLibrary ??= new ShaderLibrary();
+        }
+
         scenePass ??= new ScenePass();
         compositor ??= new Compositor();
         sceneRt ??= new RenderTarget();
@@ -1180,6 +1507,7 @@ public static unsafe partial class NoireDraw3D
 
         stats.BeginGpuTiming(device, ctx);
 
+        startup?.Advance(CameraStartupPhase.Views);
         foreach (var view in views)
         {
             if (!view.Enabled || view.IsDisposed || !view.Scene.Visible || !view.EnsureTarget(device))
@@ -1199,10 +1527,28 @@ public static unsafe partial class NoireDraw3D
             scenePass.Execute(device, ctx, in viewFrame, view.Target, view.Depth, null, null, translucentOcclusion, null, null, 0u, 0f, Vector4.Zero, Vector4.Zero, shaderLibrary!, stateCache!, stats, Wireframe, Lighting);
         }
 
-        scenePass!.BeginCollect(in frame, mainPass: true);
+        startup?.Advance(CameraStartupPhase.Collect);
+        // Without readable depth nothing can be known hidden.
+        OcclusionCuller? culler = null;
+        if (Performance.OcclusionCulling && hasDepth && !usedFallback)
+        {
+            culler = occlusionCuller ??= new OcclusionCuller();
+            culler.BeginFrame(ctx, frame.FrameId);
+        }
+
+        var thisPresent = insideFrame ? presentCounter : presentCounter - 1;
+        scenePass!.GameLitDecalsInjected = decalInject != null && Diagnostics.GameLighting && decalInject.InjectedFrame == thisPresent;
+        scenePass.GBufferInjectedPresent = gbufferInject != null && gbufferInject.InjectedFrame == thisPresent ? thisPresent : -1;
+        scenePass.FramePosePresent = thisPresent;
+        scenePass.HoldUninjected = Diagnostics.GameLighting && gbufferMissStreak <= GameLitHoldFrames;
+        scenePass.BeginCollect(in frame, mainPass: true, culler);
         im!.Consume(scenePass, in frame, stats, hasDepth, Wireframe, DecalShapeOutlines, DecalVolumeOutlines);
         foreach (var scene in scenes)
             scenePass.AddScene(scene, stats, hasDepth);
+
+        // The injection ran this frame, or has been missing for longer than a mesh waits for it.
+        if (scenePass.HadGBufferItems)
+            gbufferMissStreak = scenePass.GBufferInjectedPresent >= 0 ? 0 : gbufferMissStreak + 1;
 
         // A null SRV degrades HighestOnly to AllSurfaces.
         ID3D11ShaderResourceView* worldHeightSrv = null;
@@ -1236,9 +1582,47 @@ public static unsafe partial class NoireDraw3D
 
         var sceneStencilSrv = hasDepth ? sceneStencil.Srv : null; // t3
         var opaqueDepthSrv = frameOpaqueDepthUsable ? opaqueDepth!.Srv : null;
+        scenePass.WaterSurfaceDepthSrv = frameWaterDepthUsable ? (nint)waterDepth!.Srv : 0;
+
+        // The replay draws immediate-mode shapes from the same upload the scene pass then reuses.
+        if (scenePass.GameLitItemCount > 0)
+            scenePass.UploadDynamic(device, ctx);
+
+        gameLitMissedThisFrame = false;
+        startup?.Advance(CameraStartupPhase.ReplayOpaque);
+        var gameLitSrv = LightWithGame(device, in frame, insideFrame, translucent: false);
+        startup?.Advance(CameraStartupPhase.ReplayTranslucent);
+        var gameLitTranslucentSrv = LightWithGame(device, in frame, insideFrame, translucent: true);
+        startup?.Advance(CameraStartupPhase.ReplayDecals);
+        var gameLitDecalSrv = hasDepth ? LightDecalsWithGame(device, in frame, insideFrame, depthMap, sceneDepth.Srv) : null;
+        startup?.Advance(CameraStartupPhase.Scene);
+
+        // A game-lit object whose light is late this frame is left out for the frame rather than shown in Draw3D's own
+        // light. Only a game light missing for GameLitHoldFrames in a row (title screen, loading) falls back to it.
+        if (gameLitMissedThisFrame)
+            gameLitMissStreak++;
+        else if (scenePass.GameLitItemCount > 0 || scenePass.GameLitDecalCount > 0)
+            gameLitMissStreak = 0;
+
+        var holdGameLit = Diagnostics.GameLighting && gameLitMissStreak <= GameLitHoldFrames;
 
         scenePass.Execute(device, ctx, in frame, sceneRt!, privateDepth!, hasDepth ? sceneDepth.Srv : null, opaqueDepthSrv, translucentOcclusion,
-            worldHeightSrv, sceneStencilSrv, CharacterStencilValue, TopSurfaceThreshold, worldHeightRegion, depthMap, shaderLibrary!, stateCache!, stats, Wireframe, Lighting);
+            worldHeightSrv, sceneStencilSrv, CharacterStencilValue, TopSurfaceThreshold, worldHeightRegion, depthMap, shaderLibrary!, stateCache!, stats, Wireframe, Lighting,
+            gameLitSrv, gameLitTranslucentSrv, gameLitDecalSrv, holdGameLit);
+
+        // The opaque copy hides less than the full depth: a group under water stays drawn.
+        if (culler != null)
+            scenePass.RenderOcclusionProbes(device, ctx, culler, sceneRt!, opaqueDepthSrv != null ? opaqueDepthSrv : sceneDepth.Srv, shaderLibrary!, stateCache!);
+
+        // Measured against what the scene pass just drew, its own depth included.
+        gazeProbe ??= new GazeProbe();
+        if (gazeProbe.HasWork(frame.FrameId))
+        {
+            gazeProbe.ReadBack(ctx, frame.FrameId);
+            var gameDepth = hasDepth && !usedFallback ? (opaqueDepthSrv != null ? opaqueDepthSrv : sceneDepth.Srv) : null;
+            scenePass.RenderGazeProbes(device, ctx, gazeProbe, in frame, sceneRt!, gameDepth,
+                scenePass.LastPrivateDepthWritten ? privateDepth!.Srv : null, shaderLibrary!, stateCache!);
+        }
 
         if (scenePass.LastWantedOpaqueDepth)
         {
@@ -1271,7 +1655,17 @@ public static unsafe partial class NoireDraw3D
         lastPlateCount = plateCount;
 
         stats.FramesRendered++;
-        return new SceneRenderResult(true, rectCount);
+        if (traceStarted == 0)
+            return new SceneRenderResult(true, rectCount, default);
+
+        var source = usedGpuCamera ? CameraTraceSource.Gpu
+            : cam.HasControlViewProj ? CameraTraceSource.Control : CameraTraceSource.RenderStruct;
+        var cameraSample = new CameraTraceComposite(frame.FrameId, insideFrame ? CameraTracePath.PreUi : CameraTracePath.Present,
+            source, usedGpuCamera ? upload : default, traceStarted, backBuffer.Width, backBuffer.Height,
+            hasDepth ? sceneDepth.ActualWidth : 0, hasDepth ? sceneDepth.ActualHeight : 0,
+            new Vector2(removedJitter.X * backBuffer.Width * 0.5f, -removedJitter.Y * backBuffer.Height * 0.5f), cameraRejected);
+        startup?.Advance(CameraStartupPhase.Composite);
+        return new SceneRenderResult(true, rectCount, cameraSample, startup);
     }
 
     private static bool UiMaskActive => layering == Draw3DLayering.OverEverything && keepUiOnTop;
@@ -1280,8 +1674,9 @@ public static unsafe partial class NoireDraw3D
         => !UiMaskActive ? (layering == Draw3DLayering.UnderGameUi ? "n/a (game draws its UI over the layer)" : "off")
             : uiDiffMaskHealth?.Description ?? "pending";
 
-    private static void CompositeOverBackbuffer(RenderDevice device, ID3D11DeviceContext* ctx, in GameRenderSources.BackBufferInfo backBuffer, int rectCount)
+    private static void CompositeOverBackbuffer(RenderDevice device, ID3D11DeviceContext* ctx, in GameRenderSources.BackBufferInfo backBuffer, in SceneRenderResult result, CameraFrameTrace? trace)
     {
+        using var shaderTiming = new CameraStartupShaderScope(result.Startup);
         var composite = shaderLibrary!.GetComposite(device);
         if (composite == null)
             return;
@@ -1290,7 +1685,7 @@ public static unsafe partial class NoireDraw3D
         ID3D11ShaderResourceView* afterSrv = null;
         if (UiMaskActive && uiDiffMask is { } mask && renderTargetTap?.PresentBuffer is { } present && present != 0)
         {
-            if (mask.CaptureAfter(device, ctx, present))
+            if (renderTargetTap.PreUiCallbackSucceeded && mask.CaptureAfter(device, ctx, present))
             {
                 uiDiffMaskHealth ??= new UiDiffMaskHealth();
                 uiDiffMaskHealth.Update(device, ctx, mask, lastFrame.FrameId);
@@ -1304,7 +1699,8 @@ public static unsafe partial class NoireDraw3D
             mask.EndFrame(); // the next frame must take its own "before" snapshot
         }
 
-        compositor!.Blit(device, ctx, composite, stateCache!, LayerForComposite(device, ctx), beforeSrv, afterSrv, backbufferRtv.Get(), backBuffer.Width, backBuffer.Height, LayerOpacity, ProtectRects, ProtectFactors, rectCount);
+        compositor!.Blit(device, ctx, composite, stateCache!, LayerForComposite(device, ctx), beforeSrv, afterSrv, backbufferRtv.Get(), backBuffer.Width, backBuffer.Height, LayerOpacity, ProtectRects, ProtectFactors, result.RectCount);
+        NoteCameraComposite(trace, presentCounter - 1, in result);
     }
 
     private static ID3D11ShaderResourceView* LayerForComposite(RenderDevice device, ID3D11DeviceContext* ctx)
@@ -1330,7 +1726,7 @@ public static unsafe partial class NoireDraw3D
         temporalResolver ??= new TemporalResolver();
         // Decal-only pixels reproject through the surface they were painted on. The renderer-wide setting names it.
         var gameDepthSrv = lastFrame.HasDepth && sceneDepth != null
-            ? frameOpaqueDepthUsable && translucentOcclusion == TranslucentOcclusion.SeeThrough ? opaqueDepth!.Srv : sceneDepth.Srv
+            ? frameOpaqueDepthUsable && translucentOcclusion != TranslucentOcclusion.Occlude ? opaqueDepth!.Srv : sceneDepth.Srv
             : null;
         var gameDepthMap = new Vector4(lastDepthMap.X, lastDepthMap.Y, lastFrame.NearPlane, 1f);
         var gameDepthUv = new Vector4(lastFrame.DepthUvScale.X, lastFrame.DepthUvScale.Y, DepthSampleJitterUv.X, DepthSampleJitterUv.Y);
@@ -1388,6 +1784,35 @@ public static unsafe partial class NoireDraw3D
         }
     }
 
+    internal static bool NeedsPreUiContext(List<Scene3D> scenes, List<RenderView> views, ImDraw3D? immediate,
+        RenderTargetTap? tap, CameraFrameTrace? trace, bool capturedCamera, Action<FrameContext>? overlay)
+    {
+        if (scenePass != null || !capturedCamera || trace is { IsOpen: true } || stencilDebug
+            || NoireLib.Draw3D.Interaction.NoireInteract.MayDrawOverlay(overlay)
+            || Wireframe || DecalShapeOutlines || DecalVolumeOutlines || Diagnostics.HasPendingFrameWork
+            || !Diagnostics.PreferCapturedCamera || tap is not { InjectionEnabled: true, HasAuxiliaryWork: false }
+            || lightInject != null || gameLightWanted || decalReplayWanted || immediate is not { HasPending: false })
+            return true;
+
+        Scene3D scene;
+        lock (scenes)
+        {
+            if (scenes.Count != 1)
+                return true;
+
+            scene = scenes[0];
+        }
+
+        lock (views)
+        {
+            if (views.Count != 0)
+                return true;
+        }
+
+        lock (Scene3D.GraphLock)
+            return scene.IsDisposed || scene.NodeCount != 0 || scene.HasFramePreparers;
+    }
+
     private static bool InjectComposite(nint presentBufferResource)
     {
         if (disposed || !NeedsInjectionPoint || !enabled || !deviceObjectsReady)
@@ -1403,27 +1828,34 @@ public static unsafe partial class NoireDraw3D
         if (layering == Draw3DLayering.OverEverything)
         {
             uiDiffMask ??= new UiDiffMask();
-            uiDiffMask.CaptureBefore(device, device.Context, presentBufferResource);
-            return false;
+            return uiDiffMask.CaptureBefore(device, device.Context, presentBufferResource);
         }
 
         if (!GameRenderSources.TryGetBackBuffer(out var backBuffer) || !EnsurePresentRtv(device, presentBufferResource))
             return false;
 
-        if (!TryGetInjectCamera(out var injectCam, out var injectGpuVp))
+        if (!TryGetInjectCamera(out var injectCam, out var injectGpuVp, out var injectUpload))
             return false;
 
+        var trace = Volatile.Read(ref cameraFrameTrace);
         var ctx = device.Context;
-        guard.Capture(ctx);
         try
         {
             // The native UI has not drawn yet and paints over the layer.
-            var result = RenderMainScene(device, ctx, in backBuffer, stats, injectCam, injectGpuVp, insideFrame: true);
+            var result = RenderMainScene(device, ctx, in backBuffer, stats, injectCam, injectGpuVp, injectUpload, trace, insideFrame: true, preUiGuard: guard);
             if (result.HasContent)
             {
-                var composite = shaderLibrary!.GetComposite(device);
-                if (composite != null && sceneRt!.Srv != null)
-                    compositor!.Blit(device, ctx, composite, stateCache!, LayerForComposite(device, ctx), null, null, presentRtv.Get(), presentRtvWidth, presentRtvHeight, LayerOpacity, ProtectRects, ProtectFactors, 0);
+                // The present buffer's alpha carries marks the game's final pass reads back, such as a glow's.
+                // Covered by the layer, they would show through it.
+                using (new CameraStartupShaderScope(result.Startup))
+                {
+                    var composite = shaderLibrary!.GetComposite(device);
+                    if (composite != null && sceneRt!.Srv != null)
+                    {
+                        compositor!.Blit(device, ctx, composite, stateCache!, LayerForComposite(device, ctx), null, null, presentRtv.Get(), presentRtvWidth, presentRtvHeight, LayerOpacity, ProtectRects, ProtectFactors, 0, Diagnostics.CoverGameAlpha);
+                        NoteCameraComposite(trace, presentCounter, in result);
+                    }
+                }
 
                 // Covered behaves as AlwaysVisible here.
                 if (nameplateOcclusion == NameplateOcclusion.DepthAware)
@@ -1447,7 +1879,7 @@ public static unsafe partial class NoireDraw3D
             if (!passFaultLogged)
             {
                 passFaultLogged = true;
-                NoireLogger.LogError(ex, "Draw3D: inject render failed; falling back to the present-time composite.", "[Draw3D] ");
+                NoireLogger.LogError(ex, "Draw3D: pre-UI render failed; skipping the on-screen layer for this frame.", "[Draw3D] ");
             }
 
             return false;
@@ -1470,33 +1902,144 @@ public static unsafe partial class NoireDraw3D
             return false;
 
         var material = node.Renderer.Material;
-        var texture = material.Texture;
-        var textured = texture is { IsDisposed: false };
-
-        // A game material's normal map is AuxTexture0 and its specular map AuxTexture1.
-        var normal = material.AuxTexture0;
-        var specular = material.AuxTexture1;
-        var hasMaps = normal is { IsDisposed: false } && specular is { IsDisposed: false };
-
-        EnqueueGameLit(
-            mesh,
-            node.WorldMatrix,
-            material.Color,
-            textured,
-            textured ? texture!.SrvPointer : 0,
-            hasMaps ? normal!.SrvPointer : 0,
-            hasMaps ? specular!.SrvPointer : 0,
-            material.SurfaceParams.X > 0f ? material.SurfaceParams.X : 1f,
-            // ShapeParams as Params0, SurfaceParams as Params2, like the scene pass.
-            material.ShapeParams,
-            material.SurfaceParams.Z);
+        EnqueueGBuffer(mesh, node.WorldMatrix, material.Color, material, gameAsset: material.CustomPipeline == Assets.GameMaterialPipeline.Name);
+        if (GameLit.CastShadows && renderTargetTap is { } tap)
+        {
+            EnqueueShadowCaster(tap, mesh, node.WorldMatrix);
+            node.ManualShadowPresent = presentCounter + 1;
+        }
 
         // Suppresses the node's own draw for this frame only.
         node.GameLitFrameId = frameId;
         return true;
     }
 
-    internal static void EnqueueGameLit(Geometry.Mesh mesh, in Matrix4x4 world, Vector4 color, bool textured = false, nint srv = 0, nint normalSrv = 0, nint specularSrv = 0, float normalStrength = 1f, Vector4 dyeColorStrength = default, float dyeReference = 0f)
+    // A game material's normal map is AuxTexture0 and its specular map AuxTexture1, its dye ShapeParams and its map
+    // strengths and dye reference SurfaceParams. Other materials carry no dye.
+    // Drawn by the game's light shader in the next frame, before its composite and in the replay.
+    private static void EnqueueLight(RenderTargetTap tap, Vector3 position, Scene.SceneLight light)
+    {
+        lightInject ??= new Core.GameLightInject();
+        tap.LightInjector ??= RunLightInjection;
+        var castShadows = light.CastShadows && light.ShadowCasters != LightShadowCasters.None;
+        if (castShadows)
+        {
+            characterShaders ??= new Core.GameCharacterShaders();
+            lightInject.World ??= shadowWorld ??= new Core.GameShadowWorld();
+            tap.GBufferDrawObserver ??= ObserveGBufferDraw;
+        }
+
+        lightInject.Enqueue(new Core.GameLightInject.Item(position, light.Color, light.Intensity, light.Range, light.Specular, castShadows, light.ShadowCasters));
+    }
+
+    // Render thread, inside the tap, as the frame's first lit composite draw is about to run.
+    private static void RunLightInjection(nint context)
+    {
+        if (lightInject is not { HasLights: true } lights || renderDevice is null || shaderLibrary is null || lightingCapture is not { } capture
+            || (capture.PointLightTemplate == null && capture.MaskedPointLightTemplate == null) || !TryGetFrameView(insideFrame: true, out var view, out var viewProj))
+            return;
+
+        lights.Prepare(in view, in viewProj, presentCounter);
+        lights.DrawIntoGame(renderDevice, shaderLibrary, capture);
+    }
+
+    // Render thread, inside the tap, after each draw of the game's G-buffer pass. The first begins the shadowed lights'
+    // maps for the frame; a character's draw then goes into them once per face. A draw tessellated by a domain shader
+    // reads its camera there and is left out.
+    private static void ObserveGBufferDraw(nint context, in Core.GameDrawCapture.DrawArgs args)
+    {
+        if (lightInject is not { HasShadowedLights: true } lights || characterShaders is not { } shaders || renderDevice is null || shaderLibrary is null
+            || lightingCapture is not { OmniLayout: { } layout, ShadowMaskTemplate: not null, MaskedPointLightTemplate: not null })
+            return;
+
+        var ctx = (TerraFX.Interop.DirectX.ID3D11DeviceContext*)context;
+        if (!lights.ShadowFrameBegun(presentCounter))
+        {
+            if (!TryGetFrameView(insideFrame: true, out var view, out _))
+                return;
+
+            lights.BeginShadowFrame(renderDevice, shaderLibrary, ctx, layout, in view, presentCounter);
+        }
+
+        TerraFX.Interop.DirectX.ID3D11PixelShader* ps = null;
+        TerraFX.Interop.DirectX.ID3D11VertexShader* vs = null;
+        TerraFX.Interop.DirectX.ID3D11DomainShader* ds = null;
+        ctx->PSGetShader(&ps, null, null);
+        ctx->VSGetShader(&vs, null, null);
+        ctx->DSGetShader(&ds, null, null);
+        try
+        {
+            if (ds == null && ps != null && vs != null && shaders.TryGetCameraSlot((nint)ps, (nint)vs, out var slot))
+                lights.DuplicateCharacterDraw(ctx, in args, slot);
+        }
+        finally
+        {
+            if (ps != null)
+                ps->Release();
+            if (vs != null)
+                vs->Release();
+            if (ds != null)
+                ds->Release();
+        }
+    }
+
+    // The view the frame's light shader rebuilds positions in: the committed view-projection with the camera's
+    // projection taken off. The jitter left in it moves a light by a fraction of a pixel.
+    private static bool TryGetFrameView(bool insideFrame, out Matrix4x4 view, out Matrix4x4 viewProj)
+    {
+        view = default;
+        if (!TryGetGameViewProj(insideFrame, out viewProj) || cameraCapture is null || !cameraCapture.TryGetCommitted(presentTimePath: !insideFrame, out var committed)
+            || !GameRenderSources.TryGetCamera(out var camera) || !camera.HasRenderCamera || !Matrix4x4.Invert(camera.Proj, out var inverseProj))
+            return false;
+
+        view = committed * inverseProj;
+        return true;
+    }
+
+    // Drawn into copies of the game's depth and normals for its ambient occlusion only, as the next G-buffer pass ends.
+    private static void EnqueueAoMerge(RenderTargetTap tap, Geometry.Mesh mesh, in Matrix4x4 world, Vector4 color, Materials.Material material, bool gameAsset)
+    {
+        aoInject ??= new Core.GBufferInject();
+        aoMerge ??= new Core.GameAoMerge();
+        tap.AoMerge ??= aoMerge;
+        tap.GBufferEndInjector ??= RunGBufferEndInjection;
+        opaqueDepthKeepAlive = OpaqueDepthKeepAliveFrames;
+        aoInject.Enqueue(GBufferItem(mesh, world, color, material, gameAsset) with { AboveAll = false });
+    }
+
+    private static void EnqueueGBuffer(Geometry.Mesh mesh, in Matrix4x4 world, Vector4 color, Materials.Material material, bool gameAsset)
+    {
+        var item = GBufferItem(mesh, world, color, material, gameAsset);
+        EnqueueGameLit(item.Mesh, item.World, item.Color, item.Textured, item.Srv, item.NormalSrv, item.SpecularSrv, item.NormalStrength,
+            item.DyeColorStrength, item.DyeReference, item.Cull, item.FadeStart, item.FadeEnd, item.AboveAll);
+    }
+
+    private static Core.GBufferInject.Item GBufferItem(Geometry.Mesh mesh, in Matrix4x4 world, Vector4 color, Materials.Material material, bool gameAsset)
+    {
+        var texture = material.Texture;
+        var textured = texture is { IsDisposed: false };
+        var normal = material.AuxTexture0;
+        var specular = material.AuxTexture1;
+        var hasMaps = gameAsset && normal is { IsDisposed: false } && specular is { IsDisposed: false };
+
+        return new Core.GBufferInject.Item(
+            mesh,
+            world,
+            color,
+            textured,
+            textured ? texture!.SrvPointer : 0,
+            hasMaps ? normal!.SrvPointer : 0,
+            hasMaps ? specular!.SrvPointer : 0,
+            gameAsset && material.SurfaceParams.X > 0f ? material.SurfaceParams.X : 1f,
+            gameAsset ? material.ShapeParams : Vector4.Zero,
+            gameAsset ? material.SurfaceParams.Z : 0f,
+            material.Cull,
+            material.FadeStart,
+            material.FadeEnd,
+            material.Depth == Materials.DepthMode.Ignore);
+    }
+
+    internal static void EnqueueGameLit(Geometry.Mesh mesh, in Matrix4x4 world, Vector4 color, bool textured = false, nint srv = 0, nint normalSrv = 0, nint specularSrv = 0, float normalStrength = 1f, Vector4 dyeColorStrength = default, float dyeReference = 0f, Materials.CullMode cull = Materials.CullMode.Back, float fadeStart = 0f, float fadeEnd = 0f, bool aboveAll = false)
     {
         if (renderTargetTap is not { } tap || shaderLibrary is null || renderDevice is null)
             return;
@@ -1509,18 +2052,264 @@ public static unsafe partial class NoireDraw3D
         tap.GBufferInjectionEnabled = true;
         gbufferIdleFrames = 0;
 
-        gbufferInject.Enqueue(new Core.GBufferInject.Item(
-            mesh, world, color, textured, srv, normalSrv, specularSrv, normalStrength, dyeColorStrength, dyeReference));
-
-        if (GameLit.CastShadows)
+        // Drawn as the geometry pass ends, which the opaque snapshot paces.
+        if (aboveAll)
         {
-            shadowInject ??= new Core.ShadowInject();
-            tap.ShadowInjector ??= RunShadowInjection;
-            tap.ShadowFrameBoundary ??= shadowInject.OnFrameBoundary;
-            tap.ShadowInjectionEnabled = true;
-            shadowIdleFrames = 0;
-            shadowInject.Enqueue(new Core.ShadowInject.Item(mesh, world));
+            tap.GBufferEndInjector ??= RunGBufferEndInjection;
+            opaqueDepthKeepAlive = OpaqueDepthKeepAliveFrames;
         }
+
+        gbufferInject.Enqueue(new Core.GBufferInject.Item(
+            mesh, world, color, textured, srv, normalSrv, specularSrv, normalStrength, dyeColorStrength, dyeReference, cull, fadeStart, fadeEnd, aboveAll));
+    }
+
+    private static void EnqueueShadowCaster(RenderTargetTap tap, Geometry.Mesh mesh, in Matrix4x4 world)
+    {
+        shadowInject ??= new Core.ShadowInject();
+        tap.ShadowInjector ??= RunShadowInjection;
+        tap.ShadowFrameBoundary ??= shadowInject.OnFrameBoundary;
+        tap.ShadowInjectionEnabled = true;
+        shadowIdleFrames = 0;
+        shadowInject.Enqueue(new Core.ShadowInject.Item(mesh, world));
+        (lightInject ??= new Core.GameLightInject()).EnqueueCaster(mesh, world);
+
+        var sphere = mesh.LocalBounds.Transform(world);
+        castersNow.Add(new Vector4(sphere.Center, sphere.Radius));
+        casterHashNow = HashCode.Combine(casterHashNow, mesh, world);
+    }
+
+    // A caster set unlike last frame's has the game redraw the cached shadow maps around both, on the framework thread.
+    private static void FinishCasterFrame()
+    {
+        if (casterHashNow != casterHashLast && Diagnostics.ShadowMapRefresh)
+        {
+            CasterChangeScratch.Clear();
+            CasterChangeScratch.AddRange(castersNow);
+            CasterChangeScratch.AddRange(castersLast);
+            (shadowCacheRefresh ??= new ShadowCacheRefresh()).Request(CasterChangeScratch);
+        }
+
+        (castersNow, castersLast) = (castersLast, castersNow);
+        castersNow.Clear();
+        casterHashLast = casterHashNow;
+        casterHashNow = 0;
+    }
+
+    // Read as the frame about to be drawn holds the scene: a moving caster's shadow or decal is not a frame behind.
+    private static void EnqueuePresentTimeWork()
+    {
+        lastRetainedShadowWork = retainedShadowWork;
+        retainedShadowWork = default;
+        try
+        {
+            EnqueuePresentTimeWorkCore();
+        }
+        finally
+        {
+            FinishCasterFrame();
+            var viewer = LightShadowRule == LightShadowRule.LikeTheGame ? shadowViewer : null;
+            if (viewer != null)
+                lightInject?.ApplyGameShadowRule(viewer.Position, viewer.CharacterLamps);
+            lightInject?.NoteShadows(viewer?.Position);
+            if (shadowWorld != null && lightInject != null)
+            {
+                lightInject.CollectShadowedSpheres(ShadowedLightScratch);
+                shadowWorld.SetLights(ShadowedLightScratch);
+            }
+        }
+    }
+
+    private static void EnqueuePresentTimeWorkCore()
+    {
+        lightInject?.Clear();
+        var pass = scenePass;
+        var companionWork = pass != null && (pass.GameLitItemCount > 0 || pass.HadExplicitCasters || pass.HadGameLitDecals || pass.HadGBufferItems || pass.HadLights);
+        if (!companionWork)
+            decalInject?.Clear();
+
+        var scenes = CasterSceneScratch;
+        var casters = ShadowCasterScratch;
+        var ordinaryLighting = Lighting.Source;
+        var assetLighting = Lighting.GameAssetSource;
+        lock (Scenes)
+        {
+            scenes.Clear();
+            scenes.AddRange(Scenes);
+        }
+
+        try
+        {
+            if (renderTargetTap == null && !companionWork)
+            {
+                lock (Scene.Scene3D.GraphLock)
+                    retainedShadowWork.Considered = ShadowCasterRoster.Collect(scenes, ordinaryLighting, assetLighting, casters, presentCounter, firstOnly: true);
+                if (casters.Count == 0)
+                    return;
+            }
+
+            if (EnsureRenderTargetTap() is not { } tap)
+                return;
+
+            if (companionWork && pass!.HadGameLitDecals)
+            {
+                decalInject ??= new DecalInject();
+                tap.GBufferEndInjector ??= RunGBufferEndInjection;
+                opaqueDepthKeepAlive = OpaqueDepthKeepAliveFrames;
+            }
+
+            lock (Scene.Scene3D.GraphLock)
+            {
+                retainedShadowWork.Considered = ShadowCasterRoster.Collect(scenes, ordinaryLighting, assetLighting, casters, presentCounter);
+                foreach (var caster in casters)
+                {
+                    var world = caster.World;
+                    caster.Node.NoteFramePose(in world, presentCounter);
+                    if (caster.QueueNative)
+                    {
+                        EnqueueShadowCaster(tap, caster.Mesh, in world);
+                        retainedShadowWork.Queued++;
+                    }
+                    else
+                    {
+                        (lightInject ??= new Core.GameLightInject()).EnqueueCaster(caster.Mesh, in world);
+                    }
+                }
+
+                if (!companionWork)
+                    ShadowCasterRoster.NoteCasterTrees(casters, ShadowPoseRoots, presentCounter);
+                else
+                {
+                    foreach (var scene in scenes)
+                    {
+                        if (!scene.Visible)
+                            continue;
+
+                        // A tree with native work draws its companions at the same queued pose.
+                        foreach (var root in scene.Roots)
+                        {
+                            if (EnqueuePresentTimeWork(tap, root))
+                                ShadowCasterRoster.NoteFramePoses(root, presentCounter);
+                        }
+                    }
+                }
+            }
+
+            if (companionWork)
+                decalInject?.OnFrameBoundary();
+        }
+        finally
+        {
+            ShadowPoseRoots.Clear();
+            casters.Clear();
+            scenes.Clear();
+        }
+    }
+
+    // Returns whether the subtree queued anything into the game's frame.
+    private static bool EnqueuePresentTimeWork(RenderTargetTap tap, Scene.SceneNode node)
+    {
+        if (!node.Visible || node.IsDestroyed)
+            return false;
+
+        var queued = node.HasFramePose(presentCounter);
+        if (node.Light is { } light && Diagnostics.GameLighting)
+        {
+            var lightWorld = node.TryGetFramePose(presentCounter, out var lightPose) ? lightPose : node.PredictDrawWorld();
+            node.NoteFramePose(in lightWorld, presentCounter);
+            EnqueueLight(tap, lightWorld.Translation, light);
+            queued = true;
+        }
+
+        if (node.Renderer is { } renderer && renderer.Mesh is { IsDisposed: false, IndexCount: > 0 } mesh && MaterialData.TryFrom(renderer.Material, out var data))
+        {
+            var decal = decalInject != null && ScenePass.WantsDecalInjection(in data);
+            var gbuffer = Diagnostics.GameLighting && ScenePass.WantsGBuffer(in data);
+            var ao = Diagnostics.GameLighting && ScenePass.WantsAoMerge(in data);
+            if (!decal && !gbuffer && !ao)
+            {
+                foreach (var child in node.Children)
+                    queued |= EnqueuePresentTimeWork(tap, child);
+                return queued;
+            }
+
+            // A follower stands where the frame about to be drawn puts it, not where the last render left it.
+            var world = node.TryGetFramePose(presentCounter, out var pose) ? pose : node.PredictDrawWorld();
+            node.NoteFramePose(in world, presentCounter);
+            queued = true;
+
+            if (decal)
+                decalInject!.Enqueue(new DecalInject.Item(mesh, world, renderer.Tint * renderer.Material.Color, data, renderer.ExcludeVolumes));
+
+            if (gbuffer)
+            {
+                EnqueueGBuffer(mesh, world, renderer.Tint * renderer.Material.Color, renderer.Material, gameAsset: data.CustomPipeline == Assets.GameMaterialPipeline.Name);
+                node.GBufferPresent = presentCounter;
+            }
+
+            if (ao)
+                EnqueueAoMerge(tap, mesh, world, renderer.Tint * renderer.Material.Color, renderer.Material, gameAsset: data.CustomPipeline == Assets.GameMaterialPipeline.Name);
+        }
+
+        foreach (var child in node.Children)
+            queued |= EnqueuePresentTimeWork(tap, child);
+        return queued;
+    }
+
+    // Render thread, inside the tap, as a G-buffer bind ends and right after the opaque snapshot.
+    private static void RunGBufferEndInjection(nint context)
+    {
+        if (gbufferInject is { HasLateWork: true } late && renderDevice != null && shaderLibrary != null
+            && cameraCapture != null && cameraCapture.TryGetCommitted(presentTimePath: false, out var lateViewProj))
+        {
+            if (lastFrameValid)
+                lateViewProj = Core.CameraConstantCapture.ApplyPixelOffset(in lateViewProj, Diagnostics.GamePixelOffset, lastFrame.ViewportSize);
+
+            late.ExecuteLate(renderDevice, shaderLibrary, Matrix4x4.Transpose(lateViewProj), GameLit, presentCounter);
+        }
+
+        RunDecalInjection(context);
+        RunAoMerge();
+    }
+
+    // After everything the game and Draw3D put in the G-buffer: the merge copies the finished depth and normals.
+    private static void RunAoMerge()
+    {
+        if (aoInject is not { HasWork: true } items)
+            return;
+
+        if (aoMerge is null || renderDevice is null || shaderLibrary is null || lightingCapture is not { HasGBuffer: true } capture
+            || cameraCapture is null || !cameraCapture.TryGetCommitted(presentTimePath: false, out var viewProj))
+        {
+            items.Clear();
+            return;
+        }
+
+        if (lastFrameValid)
+            viewProj = Core.CameraConstantCapture.ApplyPixelOffset(in viewProj, Diagnostics.GamePixelOffset, lastFrame.ViewportSize);
+
+        aoMerge.Merge(renderDevice, shaderLibrary, items, Matrix4x4.Transpose(viewProj), GameLit, presentCounter,
+            capture.GBufferDepth, capture.GBufferTargets[0], capture.FrameStamp);
+    }
+
+    private static void RunDecalInjection(nint context)
+    {
+        if (decalInject is not { HasWork: true } inject || renderDevice is null || shaderLibrary is null || opaqueDepth?.Srv is null
+            || !Diagnostics.GameLighting || cameraCapture is null || !cameraCapture.TryGetCommitted(presentTimePath: false, out var viewProj))
+            return;
+
+        if (lastFrameValid)
+            viewProj = Core.CameraConstantCapture.ApplyPixelOffset(in viewProj, Diagnostics.GamePixelOffset, lastFrame.ViewportSize);
+
+        // The layer's reversed-Z column: the decal shader maps depth with it.
+        var near = lastCameraData.NearPlane > 1e-6f ? lastCameraData.NearPlane : 0.1f;
+        viewProj.M13 = 0f;
+        viewProj.M23 = 0f;
+        viewProj.M33 = 0f;
+        viewProj.M43 = near;
+        if (!Matrix4x4.Invert(viewProj, out var invViewProj))
+            return;
+
+        inject.Execute(renderDevice, shaderLibrary, (ID3D11DeviceContext*)context, in viewProj, in invViewProj, near, lastDepthMap, opaqueDepth.Srv, presentCounter);
     }
 
     /// <summary>
@@ -1556,13 +2345,14 @@ public static unsafe partial class NoireDraw3D
         if (lastFrameValid)
             viewProj = Core.CameraConstantCapture.ApplyPixelOffset(in viewProj, Diagnostics.GamePixelOffset, lastFrame.ViewportSize);
 
-        inject.Execute(renderDevice, shaderLibrary, Matrix4x4.Transpose(viewProj), GameLit);
+        inject.Execute(renderDevice, shaderLibrary, Matrix4x4.Transpose(viewProj), GameLit, presentCounter);
     }
 
-    private static bool TryGetInjectCamera(out GameRenderSources.CameraData cam, out Matrix4x4? gpuViewProj)
+    private static bool TryGetInjectCamera(out GameRenderSources.CameraData cam, out Matrix4x4? gpuViewProj, out CameraUploadStamp upload)
     {
         gpuViewProj = null;
-        if (cameraCapture != null && cameraCapture.TryGetCommitted(presentTimePath: false, out var captured))
+        upload = default;
+        if (cameraCapture != null && cameraCapture.TryGetCommitted(presentTimePath: false, out var captured, out upload))
             gpuViewProj = captured;
 
         if (renderTargetTap != null && renderTargetTap.TryGetWorldCamera(out cam))
@@ -1622,6 +2412,10 @@ public static unsafe partial class NoireDraw3D
         presentRtv = default;
         presentRtvPtr = 0;
         backbufferPtr = 0;
+        injectedSinceLastPresent = false;
+        renderTargetTap?.CancelShadowProbe("swapchain resized");
+        renderTargetTap?.ResetPresentTargets();
+        temporalResolver?.Reset();
 
         sceneRt?.Release();
         outlineMaskRt?.Release();
@@ -1701,7 +2495,53 @@ public static unsafe partial class NoireDraw3D
     private static void OnFrameworkUpdate(IFramework framework)
     {
         frameworkCameraValid = GameRenderSources.TryGetCamera(out frameworkCamera);
+        var started = Stopwatch.GetTimestamp();
+        UpdateShadowViewer();
+        UpdateCharacterSpheres();
         UpdateWorldCollision();
+        if (Diagnostics.ShadowMapRefresh)
+            shadowCacheRefresh?.Apply();
+        shadowWorld?.Collect();
+        frameworkLightMs = (float)((Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency);
+    }
+
+    // The shadow manager ranks its lamps from the local player, or from the camera when there is none.
+    private static unsafe void UpdateShadowViewer()
+    {
+        if (LightShadowRule != LightShadowRule.LikeTheGame)
+        {
+            shadowViewer = null;
+            return;
+        }
+
+        var player = NoireService.ObjectTable.LocalPlayer;
+        Vector3? position = player != null ? player.Position : frameworkCameraValid ? frameworkCamera.Origin : null;
+        var config = FFXIVClientStructs.FFXIV.Client.Graphics.Render.GraphicsConfig.Instance();
+        shadowViewer = position is { } at && config != null ? new ShadowViewer(at, config->ShadowLightValidType) : null;
+    }
+
+    // A sphere around each character for the shadowed lights, which draw characters into their maps only when one stands
+    // within reach: centred a metre above the feet, its hitbox radius plus two metres, past the height of a body.
+    private const float CharacterSphereLift = 1f;
+    private const float CharacterSphereMargin = 2f;
+    private static readonly List<Vector4> CharacterSphereScratch = new(16);
+
+    private static void UpdateCharacterSpheres()
+    {
+        if (lightInject is not { } lights)
+            return;
+
+        CharacterSphereScratch.Clear();
+        foreach (var gameObject in NoireService.ObjectTable)
+        {
+            if (gameObject is ICharacter character)
+            {
+                var at = character.Position;
+                CharacterSphereScratch.Add(new Vector4(at.X, at.Y + CharacterSphereLift, at.Z, character.HitboxRadius + CharacterSphereMargin));
+            }
+        }
+
+        lights.SetCharacterSpheres(CharacterSphereScratch.ToArray());
     }
 
     // Framework thread only, where the collision scene is safe to read.
@@ -2205,19 +3045,38 @@ public static unsafe partial class NoireDraw3D
 
                 break;
             case "water":
-                TranslucentOcclusion = TranslucentOcclusion == TranslucentOcclusion.SeeThrough ? TranslucentOcclusion.Occlude : TranslucentOcclusion.SeeThrough;
-                Print(TranslucentOcclusion == TranslucentOcclusion.SeeThrough
-                    ? "Draw3D: translucent surfaces = see through - content occludes against the depth the opaque pass left, so it shows under water."
-                    : "Draw3D: translucent surfaces = occlude (A/B) - water and later surfaces hide content like solid geometry.");
+                TranslucentOcclusion = TranslucentOcclusion switch
+                {
+                    TranslucentOcclusion.SeeThroughWater => TranslucentOcclusion.Occlude,
+                    TranslucentOcclusion.Occlude => TranslucentOcclusion.SeeThrough,
+                    _ => TranslucentOcclusion.SeeThroughWater,
+                };
+                Print(TranslucentOcclusion switch
+                {
+                    TranslucentOcclusion.SeeThroughWater => "Draw3D: translucent surfaces = see through water - water shows content under it, every other later surface hides it.",
+                    TranslucentOcclusion.Occlude => "Draw3D: translucent surfaces = occlude - water and later surfaces hide content like solid geometry.",
+                    _ => "Draw3D: translucent surfaces = see through - content occludes against the depth the opaque pass left, so it shows under water and behind later effects.",
+                });
+                break;
+            case "gamelight":
+                ArmGameLightingReport();
+                LightCensus.Take(NoireService.ObjectTable.LocalPlayer?.Position ?? Vector3.Zero);
+                Print($"Draw3D game lighting: {DescribeGameLighting()}. The next frame logs every replayed draw to /xllog.");
                 break;
             case "framedump":
                 HandleFrameDumpCommand(rest);
                 break;
             case "shadowprobe":
+                if (!enabled || !deviceObjectsReady)
+                {
+                    Print("Draw3D: the renderer must be active before probing shadow groups.");
+                    break;
+                }
+
                 if (EnsureRenderTargetTap() is { } shadowTap)
                 {
-                    shadowTap.ArmShadowProbe();
-                    Print("Draw3D: probing the next frame's shadow passes - every depth-only bind and the VS constants at its first draw. Report in the log. Stand where something visibly casts a shadow, and expect one stalled frame.");
+                    shadowTap.ArmShadowProbe(static () => shadowInject?.DescribeActiveFrame() ?? "no caster queue");
+                    Print("Draw3D: recording the next full frame's shadow groups and caster counts to the log. Expect one stalled frame.");
                 }
                 else
                 {
@@ -2255,6 +3114,280 @@ public static unsafe partial class NoireDraw3D
         NoireLogger.LogInfo(message, "[Draw3D] ");
     }
 
+    // The game-lit colour of this frame's game-lit items, or null when they fall back to Draw3D's own light.
+    private static ID3D11ShaderResourceView* LightWithGame(RenderDevice device, in FrameContext frame, bool insideFrame, bool translucent)
+    {
+        if (scenePass is not { GameLitItemCount: > 0 } pass)
+            return null;
+
+        gameLightWanted = true;
+        routeAReplay ??= new RouteAReplay();
+        if (pass.CollectGameLit(routeAReplay, translucent) == 0)
+            return null;
+
+        if (lightingCapture == null || renderTargetTap is not { LightingCaptureEnabled: true } || !Diagnostics.GameLighting)
+        {
+            routeAReplay.Clear();
+            gameLitFallbackFrames++;
+            gameLitMissedThisFrame = true;
+            return null;
+        }
+
+        if (!TryGetGameViewProj(insideFrame, out var gameViewProj))
+        {
+            routeAReplay.Clear();
+            gameLitFallbackFrames++;
+            gameLitMissedThisFrame = true;
+            return null;
+        }
+
+        // Opaque objects read the game's occlusion when it was computed with them this frame.
+        var occlusionHoldsItems = !translucent && aoMerge != null && aoMerge.CompletedStamp == lightingCapture.StampOf(!insideFrame);
+
+        // Draw3D's lights, the same this frame as the game's frame drew them.
+        routeAReplay.Lights = null;
+        if (lightInject is { HasLights: true } lights && TryGetFrameView(insideFrame, out var lightView, out var lightViewProj))
+        {
+            lights.Prepare(in lightView, in lightViewProj, presentCounter);
+            routeAReplay.Lights = lights;
+        }
+        var srv = routeAReplay.Execute(device, shaderLibrary!, lightingCapture, afterFrameBoundary: !insideFrame, gameViewProj, GameLit, translucent ? 1 : 0, occlusionHoldsItems);
+        NoteReplayOutcome(routeAReplay);
+        if (srv == null)
+        {
+            gameLitFallbackFrames++;
+            gameLitMissedThisFrame = true;
+        }
+
+        return srv;
+    }
+
+    // The colour of this frame's game-lit decals: the game's surface under them, lit with their colour as albedo.
+    private static ID3D11ShaderResourceView* LightDecalsWithGame(RenderDevice device, in FrameContext frame, bool insideFrame, Vector4 depthMap, ID3D11ShaderResourceView* sceneDepthSrv)
+    {
+        if (scenePass is not { GameLitDecalCount: > 0 } pass)
+            return null;
+
+        gameLightWanted = true;
+        decalReplayWanted = true;
+        var thisPresent = insideFrame ? presentCounter : presentCounter - 1;
+        if (lightingCapture == null || renderTargetTap is not { LightingCaptureEnabled: true } || !Diagnostics.GameLighting
+            || gbufferSnapshot is not { } snapshot || snapshot.TakenFrame != thisPresent || sceneDepthSrv == null)
+        {
+            gameLitFallbackFrames++;
+            gameLitMissedThisFrame = true;
+            return null;
+        }
+
+        if (!TryGetGameViewProj(insideFrame, out var gameViewProj) || !Matrix4x4.Invert(gameViewProj, out var gameInvViewProj))
+        {
+            gameLitFallbackFrames++;
+            gameLitMissedThisFrame = true;
+            return null;
+        }
+
+        routeAReplay ??= new RouteAReplay();
+        pass.CollectGameLitDecals(routeAReplay);
+        var inputs = new RouteAReplay.DecalInputs
+        {
+            Frame = new FrameCBData
+            {
+                ViewProj = Matrix4x4.Transpose(gameViewProj),
+                InvViewProj = Matrix4x4.Transpose(gameInvViewProj),
+                EyePosTime = new Vector4(frame.EyePos, frame.Time),
+                DepthUv = new Vector4(frame.DepthUvScale.X, frame.DepthUvScale.Y, 0f, frame.NearPlane),
+                DepthCal = new Vector4(depthMap.X, depthMap.Y, depthMap.Z, 0f),
+                DepthJitter = new Vector4(DepthSampleJitterUv.X, DepthSampleJitterUv.Y, 0f, 0f),
+            },
+            SceneDepthSrv = (nint)sceneDepthSrv,
+            NormalIdSrv = (nint)snapshot.NormalIdSrv,
+            MaterialSrv = (nint)snapshot.MaterialSrv,
+        };
+
+        var srv = routeAReplay.ExecuteDecals(device, shaderLibrary!, lightingCapture, afterFrameBoundary: !insideFrame, gameViewProj, GameLit, in inputs);
+        if (srv == null)
+        {
+            gameLitFallbackFrames++;
+            gameLitMissedThisFrame = true;
+        }
+
+        return srv;
+    }
+
+    // Render thread, inside the tap, as a G-buffer bind ends.
+    private static bool TakeGBufferSnapshot(nint context)
+    {
+        var device = renderDevice;
+        if (disposed || device == null)
+            return false;
+
+        gbufferSnapshot ??= new GBufferSnapshot();
+        return gbufferSnapshot.Take(device, (ID3D11DeviceContext*)context, presentCounter);
+    }
+
+    private static bool WantsGameLightingCapture()
+    {
+        if (!Diagnostics.GameLighting)
+            return false;
+
+        var immediatePending = im is { HasPending: true } || NoireLib.Draw3D.Interaction.NoireInteract.MaySubmitCustomOverlay();
+        var queuedLights = lightInject is { HasLights: true };
+        var shadowProbe = renderTargetTap is { ShadowProbeCapturing: true };
+        if (GameLightingDemand.RequiresCapture(Array.Empty<Scene3D>(), true, gameLightWanted, immediatePending, queuedLights, shadowProbe))
+            return true;
+
+        var scenes = LightingSceneScratch;
+        lock (Scenes)
+            scenes.AddRange(Scenes);
+
+        try
+        {
+            return GameLightingDemand.RequiresCapture(scenes, true, false, false, false, false);
+        }
+        finally
+        {
+            scenes.Clear();
+        }
+    }
+
+    private static void StartGameLightingCapture()
+    {
+        if (EnsureRenderTargetTap() is not { } tap)
+            return;
+
+        shaderIdentity ??= new GameShaderIdentity();
+        lightingCapture ??= new GameDrawCapture(shaderIdentity);
+        tap.LightingCapture = lightingCapture;
+        tap.LightingCaptureEnabled = true;
+    }
+
+    private static void StopGameLightingCapture(RenderTargetTap tap)
+    {
+        tap.LightingCaptureEnabled = false;
+        lightingCapture?.SuspendCapture();
+    }
+
+    private static void PrewarmGameLighting()
+    {
+        if (!enabled || disposed || !deviceObjectsReady || !WantsGameLightingCapture())
+            return;
+
+        gameLightIdleFrames = 0;
+        StartGameLightingCapture();
+        shaderIdentity?.Refresh();
+    }
+
+    private static void UpdateGameLighting()
+    {
+        var requested = WantsGameLightingCapture();
+        gameLightWanted = false;
+
+        if (decalReplayWanted)
+        {
+            decalReplayWanted = false;
+            decalReplayIdleFrames = 0;
+            if (EnsureRenderTargetTap() is { } decalTap)
+            {
+                decalTap.GBufferSnapshotter ??= TakeGBufferSnapshot;
+                opaqueDepthKeepAlive = OpaqueDepthKeepAliveFrames;
+            }
+        }
+        else if (renderTargetTap is { GBufferSnapshotter: not null } idleDecalTap && ++decalReplayIdleFrames > GBufferIdleFramesBeforeOff)
+        {
+            idleDecalTap.GBufferSnapshotter = null;
+        }
+
+        var recording = renderTargetTap is { LightingCaptureEnabled: true };
+        var keepRecording = Diagnostics.GameLighting
+            && GameLightingDemand.KeepRecording(ref gameLightIdleFrames, recording, requested, GBufferIdleFramesBeforeOff);
+        if (keepRecording && !recording)
+            StartGameLightingCapture();
+        else if (!keepRecording && renderTargetTap is { LightingCaptureEnabled: true } idleTap)
+            StopGameLightingCapture(idleTap);
+
+        if (renderTargetTap is { LightingCaptureEnabled: true })
+        {
+            shaderIdentity?.Refresh();
+            if (lightInject is { HasShadowedLights: true })
+                characterShaders?.Refresh();
+        }
+    }
+
+    internal static string DescribeGameLighting()
+    {
+        if (lightingCapture == null)
+            return "off (nothing asked for the game's lights)";
+
+        var enabled = renderTargetTap is { LightingCaptureEnabled: true };
+        var replay = routeAReplay;
+        return $"{(enabled ? "capturing" : "idle (counts from last capture)")}; {shaderIdentity?.Count ?? 0} game shaders known, {shaderIdentity?.DescribePosts() ?? "no post effects found"}; {lightingCapture.RecordsLastFrame} draws captured, "
+               + $"{lightingCapture.Faults} capture faults, {lightingCapture.OverflowLastFrame} past the capture's limit, "
+               + $"{lightingCapture.DrawsAfterCompositeLastFrame} draws after the composite, post effects bound {DescribePostsSeen(lightingCapture.PostsSeenLastFrame)}; "
+               + (replay == null ? "no replay yet" : $"last replay {replay.LastOutcome}{(replay.LastOutcome == RouteAReplay.Outcome.Failed && replay.LastFailure.Length > 0 ? $" ({replay.LastFailure})" : string.Empty)}: {replay.LastItems} objects, {replay.LastReplayedDraws} draws replayed, {replay.LastSkippedDraws} skipped, {replay.LastCopies} copies")
+               + $"; {gameLitFallbackFrames} frames fell back to Draw3D's own light; {shadowCacheRefresh?.LastRefreshed ?? 0} cached shadow maps refreshed last time"
+               + $"; {lightInject?.Count ?? 0} Draw3D lights (shadow rule {LightShadowRule}), {lightInject?.LastDrawnIntoGame ?? 0} drawn into the game's frame ({lightInject?.LastShadowedIntoGame ?? 0} shadowed; {lightInject?.ShadowSummary ?? "none yet"}), light pass cost: {lightInject?.CostSummary ?? "not measured yet"}, framework {frameworkLightMs:F2} ms; "
+               + (lightingCapture.PointLightTemplate is { } template ? $"light shader pointlighting ps {template.Variant} ({template.DescribeInputs()})" : "no unshadowed game light seen yet")
+               + (lightingCapture.MaskedPointLightTemplate is { } masked ? $", shadowed ps {masked.Variant} ({masked.DescribeInputs()})" : ", no shadowed game light seen yet")
+               + (lightingCapture.ShadowMaskTemplate is { } mask && lightingCapture.OmniLayout is { } layout
+                   ? $", shadow mask ps {mask.Variant} ({mask.InputCount} inputs), maps {layout.Describe()}, bias {lightingCapture.ShadowBias}, game lamp agrees with the index table on {lightingCapture.IndexTableAgreement:P1}"
+                   : lightingCapture.ShadowMaskFailure.Length > 0 ? $", shadow mask not learnt: {lightingCapture.ShadowMaskFailure}" : ", no game shadow mask seen yet")
+               + $"; world shadows: {shadowWorld?.Placements.Length ?? 0} objects near the lights, {lightInject?.LastWorldObjects ?? 0} in the last redrawn map, "
+               + $"{lightInject?.LastWorldRedraws ?? 0} maps redrawn last frame, last redraw because {lightInject?.LastRedrawReason ?? "none"}, {shadowWorld?.MeshCount ?? 0} models kept"
+               + $"; the game drew {lightingCapture.PointLightDrawsLastFrame} point lights last frame, {lightingCapture.ShadowMaskDrawsLastFrame} with a shadow mask"
+               + $"; scene lights around the player: {LightCensus.Last}";
+    }
+
+    internal static void ArmGameLightingReport() => routeAReplay?.ArmReport();
+
+    internal static bool TryCaptureGameLightingReport(Action<string?> complete, CancellationToken cancellationToken)
+        => Diagnostics.GameLighting && routeAReplay?.TryArmTextReport(complete, cancellationToken) == true;
+
+    internal static bool TryCaptureShadowReport(Action<string?> complete, CancellationToken cancellationToken)
+        => enabled && deviceObjectsReady && !cancellationToken.IsCancellationRequested
+            && EnsureRenderTargetTap()?.ArmShadowProbe(static () => shadowInject?.DescribeActiveFrame() ?? "no caster queue", complete, cancellationToken) == true;
+
+    // The camera the game's own G-buffer pass drew this frame with, jitter included, as the G-buffer injection draws with
+    // it. The replay works in the game's pixel grid with it.
+    private static bool TryGetGameViewProj(bool insideFrame, out Matrix4x4 viewProj)
+    {
+        if (cameraCapture is null || !cameraCapture.TryGetCommitted(presentTimePath: !insideFrame, out viewProj))
+        {
+            viewProj = default;
+            return false;
+        }
+
+        if (lastFrameValid)
+            viewProj = Core.CameraConstantCapture.ApplyPixelOffset(in viewProj, Diagnostics.GamePixelOffset, lastFrame.ViewportSize);
+
+        return true;
+    }
+
+    private static string DescribePostsSeen(int bits)
+    {
+        if (bits == 0)
+            return "none";
+
+        var names = new List<string>(3);
+        foreach (var (file, stage) in GameShaderIdentity.PostEffects)
+        {
+            if ((bits & (1 << (int)stage)) != 0)
+                names.Add(file);
+        }
+
+        return string.Join(", ", names);
+    }
+
+    private static void NoteReplayOutcome(RouteAReplay replay)
+    {
+        var outcome = replay.LastOutcome;
+        var key = outcome == RouteAReplay.Outcome.Failed ? $"{outcome}: {replay.LastFailure}" : outcome.ToString();
+        if (outcome == RouteAReplay.Outcome.Nothing || key == loggedReplayOutcome)
+            return;
+
+        loggedReplayOutcome = key;
+        NoireLogger.LogInfo($"Draw3D game lighting replay: {key} ({replay.LastItems} items, {replay.LastReplayedDraws} draws replayed).", "[Draw3D] ");
+    }
+
     private static RenderTargetTap? EnsureRenderTargetTap()
     {
         if (renderTargetTap != null)
@@ -2278,6 +3411,8 @@ public static unsafe partial class NoireDraw3D
                 {
                     capture.Dispose();
                 }
+
+                tap.SetLightingPrewarm(Diagnostics.GameLighting ? PrewarmGameLighting : null);
             }
         }
         catch (Exception ex)
@@ -2296,12 +3431,13 @@ public static unsafe partial class NoireDraw3D
             return new Draw3DStats
             {
                 FramesRendered = 0, FramesSkippedDisabled = 0, FramesSkippedInitPending = 0, FramesSkippedNoDevice = 0,
-                FramesSkippedNoCamera = 0, FramesSkippedZeroSize = 0, FramesSkippedEmpty = 0, FramesSkippedUiHidden = 0, DepthOffFrames = 0,
+                FramesSkippedNoCamera = 0, FramesSkippedZeroSize = 0, FramesSkippedEmpty = 0, FramesSkippedTransparent = 0, FramesSkippedUiHidden = 0, DepthOffFrames = 0,
                 OpaqueDepthFrames = 0, OpaqueDepthMissedFrames = 0, OpaqueDepthSource = "off",
                 DisposedAssetDraws = 0, ImCommandsDropped = 0, DrawCalls = 0, Instances = 0, Triangles = 0, Batches = 0,
-                ObjectCbUpdates = 0, CulledItems = 0, VisibleItems = 0, ProtectRects = 0, DepthAvailable = false, UsedFallbackCamera = false,
+                ObjectCbUpdates = 0, CulledItems = 0, OccludedGroups = 0, VisibleItems = 0, ProtectRects = 0, DepthAvailable = false, UsedFallbackCamera = false,
                 DepthSource = "none", SceneGpuMs = 0, CompositeGpuMs = 0,
                 CameraCapture = "not installed", GpuCameraFrames = 0, ControlCameraFrames = 0, CameraRejectedAtUse = 0, UsedGpuCamera = false,
+                GameLighting = DescribeGameLighting(),
                 LastPickMicros = 0, LastPickNodes = 0, LastPickRefined = 0,
             };
         }
@@ -2315,6 +3451,7 @@ public static unsafe partial class NoireDraw3D
             FramesSkippedNoCamera = s.FramesSkippedNoCamera,
             FramesSkippedZeroSize = s.FramesSkippedZeroSize,
             FramesSkippedEmpty = s.FramesSkippedEmpty,
+            FramesSkippedTransparent = s.FramesSkippedTransparent,
             FramesSkippedUiHidden = s.FramesSkippedUiHidden,
             DepthOffFrames = s.DepthOffFrames,
             OpaqueDepthFrames = s.OpaqueDepthFrames,
@@ -2323,19 +3460,24 @@ public static unsafe partial class NoireDraw3D
             DisposedAssetDraws = s.DisposedAssetDraws,
             ImCommandsDropped = s.ImCommandsDropped,
             DrawCalls = s.DrawCalls,
+            ShadowCandidates = lastRetainedShadowWork.Considered,
+            ShadowCastersQueued = lastRetainedShadowWork.Queued,
+            NativeShadowDrawCalls = shadowInject?.LastDrawCalls ?? 0,
             Instances = s.Instances,
             Triangles = s.Triangles,
             Batches = s.Batches,
             ObjectCbUpdates = s.ObjectCbUpdates,
             CulledItems = s.CulledItems,
+            OccludedGroups = s.OccludedGroups,
             VisibleItems = s.VisibleItems,
             ProtectRects = s.ProtectRects,
             DepthAvailable = s.DepthAvailable,
             UsedFallbackCamera = s.UsedFallbackCamera,
-            DepthSource = DescribeDepthSource(s.DepthAvailable),
+            DepthSource = DescribeDepthSource(s),
             SceneGpuMs = s.SceneGpuMs,
             CompositeGpuMs = s.CompositeGpuMs,
             CameraCapture = cameraCapture?.Describe() ?? "not installed",
+            GameLighting = DescribeGameLighting(),
             GpuCameraFrames = s.GpuCameraFrames,
             ControlCameraFrames = s.ControlCameraFrames,
             CameraRejectedAtUse = s.CameraRejectedAtUse,
@@ -2351,8 +3493,7 @@ public static unsafe partial class NoireDraw3D
     internal static string UiMaskReport()
     {
         if (layering == Draw3DLayering.UnderGameUi)
-            return "Draw3D UI mask: not used - under the game UI the game draws its own UI over the layer, letter-exact and for free. "
-                   + "The mask only exists for the over-everything path ('/noire3d ontop' switches).";
+            return $"Draw3D under the game UI: {Diagnostics.InjectionDescription}. No late overlay on a missed frame.";
 
         if (!keepUiOnTop)
             return "Draw3D UI mask: off (NativeUi.KeepUiOnTop = false) - the layer covers the game UI.";
@@ -2365,7 +3506,7 @@ public static unsafe partial class NoireDraw3D
             ? "\n  grid difference: " + string.Join(" ", Array.ConvertAll(s, d => d.ToString("F2")))
             : "\n  grid difference: not sampled yet (give it ~2 seconds)";
 
-        return $"Draw3D UI mask (over everything, keep UI on top):\n  render-thread hook: {tapState}\n  health: {UiMaskDescription}{samples}"
+        return $"Draw3D UI mask (over everything, keep UI on top):\n  render-thread hook: {tapState}; {Diagnostics.InjectionDescription}\n  health: {UiMaskDescription}{samples}"
                + "\n  The mask is the difference between the present buffer before and after the game drew its UI. A"
                + "\n  non-zero sample means the UI covers that grid point. All zeroes with the HUD on screen means the"
                + "\n  pre-UI snapshot is not landing where the UI is drawn; all non-zero means the snapshots are not"
@@ -2406,10 +3547,10 @@ public static unsafe partial class NoireDraw3D
     }
 
     private static string DescribeOpaqueDepth()
-        => $"{renderTargetTap?.OpaqueDepthDescription ?? "off"}; copy {opaqueDepth?.Description ?? "none"}; default {translucentOcclusion}";
+        => $"{renderTargetTap?.OpaqueDepthDescription ?? "off"}; copy {opaqueDepth?.Description ?? "none"}; water surface {renderTargetTap?.WaterDepthDescription ?? "off"}; default {translucentOcclusion}";
 
-    private static string DescribeDepthSource(bool hasDepth)
-        => $"{sceneDepth?.Description ?? "none"}; map: {DepthMapDescription(in lastDepthMap, hasDepth)}; uiMask: {UiMaskDescription}";
+    private static string DescribeDepthSource(RenderStats stats)
+        => $"{sceneDepth?.Description ?? "none"}; map: {DepthMapDescription(in lastDepthMap, stats.DepthAvailable)}; uiMask: {UiMaskDescription}; pre-UI misses: {stats.FramesMissedPreUi}";
 
     internal static string DepthMapDescription(in Vector4 map, bool hasDepth)
         => !hasDepth
@@ -2425,43 +3566,78 @@ public static unsafe partial class NoireDraw3D
 
     internal static GameRenderSources.CameraData LastCameraData => lastCameraData;
 
-    private static void PickNode(SceneNode node, Vector3 origin, Vector3 direction, Vector3? groundSurface, List<PickHit> hits, ref int nodes, ref int refined)
+    // Caller holds Scene3D.GraphLock. Fills pickCandidates with every node whose bounds the ray crosses.
+    private static void GatherPickCandidates(Vector3 origin, Vector3 direction, float maxDistance, ref int nodes)
+    {
+        pickCandidates.Clear();
+        var broadPhase = Performance.PickBroadPhase;
+        lock (Scenes)
+        {
+            foreach (var scene in Scenes)
+            {
+                if (!broadPhase)
+                    scene.PickIndex = null;
+
+                if (!scene.Visible)
+                    continue;
+
+                if (broadPhase)
+                {
+                    (scene.PickIndex ??= new ScenePickIndex(scene)).Collect(origin, direction, maxDistance, pickCandidates, ref nodes);
+                    continue;
+                }
+
+                foreach (var root in scene.Roots)
+                    GatherPickCandidatesLinear(root, origin, direction, maxDistance, ref nodes);
+            }
+        }
+    }
+
+    private static void GatherPickCandidatesLinear(SceneNode node, Vector3 origin, Vector3 direction, float maxDistance, ref int nodes)
     {
         if (!node.Visible || node.Destroyed)
             return;
 
         nodes++;
-        var renderer = node.Renderer;
-        if (renderer != null && !renderer.Mesh.IsDisposed)
-        {
-            if (renderer.Material.Domain == MaterialDomain.GroundDecal)
-            {
-                if (TryPickDecal(node, renderer, origin, direction, groundSurface, out var dt))
-                    hits.Add(new PickHit(node, dt, null));
-            }
-            else
-            {
-                var world = node.ResolveWorld();
-                var bounds = renderer.Mesh.LocalBounds.Transform(world);
-                if (RaySphere(origin, direction, bounds, out var sphereT))
-                {
-                    var mesh = renderer.Mesh;
-                    if (mesh.CpuVertices != null && (mesh.CpuIndices16 != null || mesh.CpuIndices32 != null))
-                    {
-                        refined++;
-                        if (RayMesh(origin, direction, mesh, world, out var t, out var tri))
-                            hits.Add(new PickHit(node, t, tri));
-                    }
-                    else
-                    {
-                        hits.Add(new PickHit(node, sphereT, null));
-                    }
-                }
-            }
-        }
+        if (ScenePickIndex.TryGetBounds(node, out var bounds)
+            && Geometry.SphereBvh.TryEnter(origin, direction, bounds.Center, bounds.Radius, out var entry, out var sphereT)
+            && entry <= maxDistance)
+            pickCandidates.Add(new PickCandidate(node, entry, sphereT));
 
         foreach (var child in node.Children)
-            PickNode(child, origin, direction, groundSurface, hits, ref nodes, ref refined);
+            GatherPickCandidatesLinear(child, origin, direction, maxDistance, ref nodes);
+    }
+
+    private static bool TryResolvePickCandidate(in PickCandidate candidate, Vector3 origin, Vector3 direction, Vector3? groundSurface, ref int refined, out PickHit hit)
+    {
+        hit = default;
+        var node = candidate.Node;
+        var renderer = node.Renderer;
+        if (renderer == null || renderer.Mesh.IsDisposed)
+            return false;
+
+        if (renderer.Material.Domain == MaterialDomain.GroundDecal)
+        {
+            if (!TryPickDecal(node, renderer, origin, direction, groundSurface, out var dt))
+                return false;
+
+            hit = new PickHit(node, dt, null);
+            return true;
+        }
+
+        var mesh = renderer.Mesh;
+        if (mesh.CpuVertices == null || (mesh.CpuIndices16 == null && mesh.CpuIndices32 == null))
+        {
+            hit = new PickHit(node, candidate.SphereDistance, null);
+            return true;
+        }
+
+        refined++;
+        if (!RayMesh(origin, direction, mesh, node.ResolveDrawWorld(), out var t, out var tri))
+            return false;
+
+        hit = new PickHit(node, t, tri);
+        return true;
     }
 
     private static bool TryPickDecal(SceneNode node, MeshRenderer renderer, Vector3 origin, Vector3 direction, Vector3? groundSurface, out float t)
@@ -2584,9 +3760,6 @@ public static unsafe partial class NoireDraw3D
 
         return inside;
     }
-
-    private static bool RaySphere(Vector3 origin, Vector3 direction, in Geometry.BoundingSphere sphere, out float t)
-        => Geometry3DHelper.RaySphere(origin, direction, sphere.Center, sphere.Radius, out t);
 
     private static bool RayMesh(Vector3 origin, Vector3 direction, Geometry.Mesh mesh, in Matrix4x4 world, out float bestT, out int bestTriangle)
     {

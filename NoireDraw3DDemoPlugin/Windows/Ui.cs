@@ -58,6 +58,7 @@ internal static class Ui
     };
 
     private static int formDepth;
+    private static string formId = string.Empty;
 
     public static float Scale => ImGuiHelpers.GlobalScale;
 
@@ -217,12 +218,16 @@ internal static class Ui
     public readonly ref struct FormScope
     {
         private readonly bool open;
+        private readonly string outerId;
 
         internal FormScope(string id, float labelWidth)
         {
+            outerId = formId;
             open = ImGui.BeginTable(id, 2, ImGuiTableFlags.SizingFixedFit);
             if (!open)
                 return;
+
+            formId = id;
 
             ImGui.TableSetupColumn("##caption", ImGuiTableColumnFlags.WidthFixed, labelWidth * Scale);
             ImGui.TableSetupColumn("##control", ImGuiTableColumnFlags.WidthStretch);
@@ -235,6 +240,7 @@ internal static class Ui
                 return;
 
             formDepth--;
+            formId = outerId;
             ImGui.EndTable();
         }
     }
@@ -323,11 +329,12 @@ internal static class Ui
         }
     }
 
+    // The toggle's animation is keyed by its id alone, so two toggles of one name in two forms need two ids.
     public static void Toggle(string label, Func<bool> get, Action<bool> set, string? hint = null)
     {
         Row(label, hint);
         var v = get();
-        if (NoireButtons.Toggle($"##{label}", ref v, ToggleLook))
+        if (NoireButtons.Toggle($"##{formId}.{label}", ref v, ToggleLook))
             set(v);
     }
 

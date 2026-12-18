@@ -66,6 +66,10 @@ public interface IPointerInteractor
     /// <param name="frame">The current render-frame snapshot.</param>
     void DrawOverlay(in FrameContext frame) { }
 
+    /// <summary>Whether a press on the element begins a drag that takes the mouse from the game camera (default true). Off, a drag over it moves the camera and only a click reaches it.</summary>
+    /// <param name="token">The hovered element.</param>
+    bool IsDraggable(object token) => true;
+
     /// <summary>Whether this interactor reads ImGui IO and owns the mouse through its own window. Scene picking is skipped while it does.</summary>
     bool SelfDriven => false;
 
@@ -76,4 +80,10 @@ public interface IPointerInteractor
     /// <summary>Whether a hit is blocked by game-drawn obstacles nearer than it under <see cref="NoireInteract.ObstacleOcclusionMode"/> (default false).</summary>
     /// <param name="token">The hit element from <see cref="HitTest"/>.</param>
     bool OccludesBehindObstacles(object token) => false;
+}
+
+// Only for built-in input clients using the empty render-thread callback.
+// Unknown clients can submit immediate geometry, even on their first frame.
+internal interface IInputOnlyInteractor : IPointerInteractor
+{
 }

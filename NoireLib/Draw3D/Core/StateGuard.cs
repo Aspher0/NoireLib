@@ -26,11 +26,12 @@ internal sealed unsafe class StateGuard
     // The shadow injection reads t0 on the vertex stage inside the game's shadow pass, where skinning may be bound.
     private ID3D11ShaderResourceView* vsSrv0;
 
-    // The G-buffer injection binds t4 and t5 inside the game's geometry pass. A slot left bound is read by the game's next draw.
-    private const int PsSrvSlotCount = 6;
+    // The G-buffer injection binds t4 and t5 inside the game's geometry pass, the scene pass up to t8. A slot left
+    // bound is read by the game's next draw.
+    private const int PsSrvSlotCount = 9;
 
     private ID3D11PixelShader* ps;
-    private ID3D11Buffer* psCb0, psCb1;
+    private ID3D11Buffer* psCb0, psCb1, psCb2, psCb3;
     private readonly void*[] psSrvs = new void*[PsSrvSlotCount];
     private ID3D11SamplerState* psSamp0, psSamp1;
 
@@ -86,8 +87,9 @@ internal sealed unsafe class StateGuard
 
         fixed (ID3D11PixelShader** p = &ps)
             ctx->PSGetShader(p, null, null);
-        ctx->PSGetConstantBuffers(0, 2, cbs);
-        psCb0 = cbs[0]; psCb1 = cbs[1];
+        var psCbs = stackalloc ID3D11Buffer*[4];
+        ctx->PSGetConstantBuffers(0, 4, psCbs);
+        psCb0 = psCbs[0]; psCb1 = psCbs[1]; psCb2 = psCbs[2]; psCb3 = psCbs[3];
         fixed (void** p = psSrvs)
             ctx->PSGetShaderResources(0, PsSrvSlotCount, (ID3D11ShaderResourceView**)p);
         var samps = stackalloc ID3D11SamplerState*[2];
@@ -174,8 +176,9 @@ internal sealed unsafe class StateGuard
         }
 
         ctx->PSSetShader(ps, null, 0);
-        var cbs = stackalloc ID3D11Buffer*[2] { psCb0, psCb1 };
-        ctx->PSSetConstantBuffers(0, 2, cbs);
+        var psCbs = stackalloc ID3D11Buffer*[4] { psCb0, psCb1, psCb2, psCb3 };
+        ctx->PSSetConstantBuffers(0, 4, psCbs);
+        var cbs = stackalloc ID3D11Buffer*[2];
         fixed (void** p = psSrvs)
             ctx->PSSetShaderResources(0, PsSrvSlotCount, (ID3D11ShaderResourceView**)p);
         var samps = stackalloc ID3D11SamplerState*[2] { psSamp0, psSamp1 };
@@ -227,6 +230,8 @@ internal sealed unsafe class StateGuard
         ComPtrUtil.Release(ref ps);
         ComPtrUtil.Release(ref psCb0);
         ComPtrUtil.Release(ref psCb1);
+        ComPtrUtil.Release(ref psCb2);
+        ComPtrUtil.Release(ref psCb3);
         for (var i = 0; i < psSrvs.Length; i++)
         {
             if (psSrvs[i] != null)

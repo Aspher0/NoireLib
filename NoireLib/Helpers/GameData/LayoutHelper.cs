@@ -1,4 +1,5 @@
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
+using System.Collections.Generic;
 
 namespace NoireLib.Helpers;
 
@@ -131,6 +132,32 @@ public static unsafe class LayoutHelper
 
         var layout = ActiveLayout();
         return layout == null ? null : layout->LayerFilterKey;
+    }
+
+    /// <summary>The shared groups the loaded layout holds and reports inactive, by the level file's instance id.</summary>
+    /// <returns>The instance ids, or null when there is no character or no fully built layout.</returns>
+    public static IReadOnlySet<uint>? InactiveSharedGroups()
+    {
+        if (!CharacterHelper.IsStateReady)
+            return null;
+
+        var layout = ActiveLayout();
+        if (layout == null)
+            return null;
+
+        var found = new HashSet<uint>();
+        if (!layout->InstancesByType.TryGetValuePointer(InstanceType.SharedGroup, out var byId) || byId == null || byId->Value == null)
+            return found;
+
+        foreach (var pair in *byId->Value)
+        {
+            // A group nested in another carries its parent's key as SubId; only the level file's own placements are reported.
+            var instance = pair.Item2.Value;
+            if (instance != null && !instance->IsActive && instance->SubId == 0)
+                found.Add(instance->Id.InstanceKey);
+        }
+
+        return found;
     }
 
     private static LayoutManager* ActiveLayout()

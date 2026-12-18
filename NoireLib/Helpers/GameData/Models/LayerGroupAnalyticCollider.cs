@@ -41,6 +41,15 @@ public sealed record LayerGroupAnalyticCollider
     /// <summary>The primitive's transform in the placement's local space: scale, then rotation, then translation.</summary>
     public required Matrix4x4 Local { get; init; }
 
+    /// <summary>The translation <see cref="Local"/> is built from, as the file stores it.</summary>
+    public Vector3 Translation { get; init; }
+
+    /// <summary>The Euler angles in radians <see cref="Local"/> is built from, as the file stores them.</summary>
+    public Vector3 Rotation { get; init; }
+
+    /// <summary>The scale <see cref="Local"/> is built from, as the file stores it.</summary>
+    public Vector3 Scale { get; init; }
+
     /// <summary>The bounds the file stores for the primitive, in the placement's local space.</summary>
     public required Vector3 BoundsMin { get; init; }
 

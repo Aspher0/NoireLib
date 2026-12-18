@@ -30,10 +30,10 @@ internal static class HttpResponseWriter
     };
 
     public static Task WriteAsync(Stream stream, int status, object body, Guid instance, double? retryAfterSeconds, CancellationToken cancellationToken)
-        => WriteAsync(stream, status, body, instance, retryAfterSeconds, false, null, cancellationToken);
+        => WriteAsync(stream, status, body, instance, retryAfterSeconds, false, null, false, cancellationToken);
 
     public static Task WriteAsync(Stream stream, int status, object body, Guid instance, double? retryAfterSeconds, bool idempotentReplay, CancellationToken cancellationToken)
-        => WriteAsync(stream, status, body, instance, retryAfterSeconds, idempotentReplay, null, cancellationToken);
+        => WriteAsync(stream, status, body, instance, retryAfterSeconds, idempotentReplay, null, false, cancellationToken);
 
     public static async Task WriteAsync(
         Stream stream,
@@ -43,6 +43,7 @@ internal static class HttpResponseWriter
         double? retryAfterSeconds,
         bool idempotentReplay,
         IReadOnlyList<KeyValuePair<string, string>>? extraHeaders,
+        bool keepAlive,
         CancellationToken cancellationToken)
     {
         var payload = NoireRemoteJson.WriteBytes(body);
@@ -69,7 +70,7 @@ internal static class HttpResponseWriter
                 header.Append(pair.Key).Append(": ").Append(pair.Value).Append("\r\n");
         }
 
-        header.Append("Connection: close\r\n\r\n");
+        header.Append(keepAlive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
 
         var headerBytes = Encoding.ASCII.GetBytes(header.ToString());
 
@@ -150,7 +151,7 @@ internal static class HttpResponseWriter
             },
         };
 
-        return WriteAsync(stream, failure.Status, envelope, instance, failure.RetryAfterSeconds, false, failure.ExtraHeaders, cancellationToken);
+        return WriteAsync(stream, failure.Status, envelope, instance, failure.RetryAfterSeconds, false, failure.ExtraHeaders, false, cancellationToken);
     }
 
     // The one answer that is not JSON and does not close. Everything after it is frames.

@@ -1,17 +1,17 @@
 using NoireDraw3DDemoPlugin.Helpers;
 using NoireDraw3DDemoPlugin.Models;
-using NoireLib;
-using NoireLib.Draw3D;
 using NoireLib.Draw3D.Assets;
 using NoireLib.Draw3D.Materials;
 using NoireLib.Draw3D.Scene;
 using NoireLib.Helpers;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Numerics;
 
 namespace NoireDraw3DDemoPlugin.Services;
 
+// Loads models from the game archives into a demo scene, one object per model, each with its own look.
 internal sealed class GameAssetService : IDisposable
 {
     public enum Shading
@@ -40,35 +40,25 @@ internal sealed class GameAssetService : IDisposable
 
     private int nextSlot;
 
-    // Draws into the game's G-buffer, lit and occluded like the game's own geometry.
-    public bool GameLit { get; set; }
-
     private Dictionary<string, GameMaterial> pendingMaterials = new(StringComparer.Ordinal);
 
-    private Scene3D? scene;
-
     public string ModelPath { get; set; } = "bgcommon/hou/indoor/general/0001/bgparts/fun_b0_m0001.mdl";
+
+    // The item name the next spawn is listed under, empty for the file's own name.
+    public string ModelLabel { get; set; } = string.Empty;
 
     // Empty loads every layer.
     public string LayerFilter { get; set; } = string.Empty;
     public int Lod { get; set; }
     public int Variant { get; set; } = 1;
-    public bool UseGameMaterials { get; set; } = true;
-    public Shading Shade { get; set; } = Shading.Game;
-    public bool OverrideDye { get; set; }
-    public Vector3 Dye { get; set; } = new(0.82f, 0.68f, 0.45f);
-    public bool IgnoreSceneLight { get; set; }
-    public float DyeReference { get; set; }
-    public float NormalStrength { get; set; } = 1f;
-    public float SpecularStrength { get; set; }
     public bool ImportVertexColors { get; set; }
     public bool KeepCpuData { get; set; } = true;
 
+    // The next spawn's starting values. Each spawned model then keeps its own.
+    public GameAssetLook Look { get; set; } = new();
     public bool UnjoinMeshes { get; set; }
-
-    private bool appliedUnjoinMeshes;
-    public Vector4 Tint { get; set; } = Vector4.One;
     public float Distance { get; set; } = 4f;
+
     public string Status { get; set; } = string.Empty;
     public bool Failed { get; private set; }
     public bool Loading { get; private set; }
@@ -78,38 +68,54 @@ internal sealed class GameAssetService : IDisposable
     private ushort pendingStain;
 
     private bool pendingAtLevelPosition;
-    private Shading appliedShading;
-    private bool appliedOverrideDye;
-    private Vector3 appliedDye;
-    private bool appliedIgnoreSceneLight;
-    private float appliedDyeReference;
-    private float appliedNormalStrength;
-    private float appliedSpecularStrength;
-    private Vector4 appliedTint = Vector4.One;
-    private bool appliedUseGameMaterials = true;
-    private float appliedDistance = 4f;
-
-    private bool appliedPipelineReady;
-
+    private DemoScene? pendingTarget;
+    private string pendingLabel = string.Empty;
     private string loadedFrom = string.Empty;
+    private SpawnedModel? spawned;
 
     public void Update()
     {
+        Prune();
         ConsumeLoaded();
         RefreshMaterialsIfChanged();
     }
 
-    public void BeginLoad()
+    // The model a spawn finished since the last call, once.
+    public SpawnedModel? TakeSpawned()
+    {
+        var model = spawned;
+        spawned = null;
+        return model;
+    }
+
+    // The model a node belongs to: its root, or any node under it.
+    public SpawnedModel? FindModel(SceneNode? node)
+    {
+        for (var current = node; current != null; current = current.Parent)
+        {
+            foreach (var model in models)
+            {
+                if (ReferenceEquals(model.Root, current))
+                    return model;
+            }
+        }
+
+        return null;
+    }
+
+    public void BeginLoad(DemoScene target)
     {
         Loading = true;
         Failed = false;
         Status = string.Empty;
+        pendingTarget = target;
+        pendingLabel = ModelLabel.Length > 0 ? ModelLabel : Path.GetFileNameWithoutExtension(ModelPath);
 
         var requestedPath = ModelPath;
         var requestedLod = Lod;
         var requestedVariant = Variant;
         var colors = ImportVertexColors;
-        var withMaterials = UseGameMaterials;
+        var withMaterials = Look.UseGameMaterials;
         var requestedLayers = LayerFilter.Trim();
 
         _ = LoadAsync(requestedPath, requestedLayers, requestedLod, requestedVariant, colors, withMaterials);
@@ -196,12 +202,21 @@ internal sealed class GameAssetService : IDisposable
         if (loaded is null)
             return;
 
-        var target = EnsureScene();
-        if (target is null)
-            return;
-
         var parts = loaded;
         loaded = null;
+
+        var demo = pendingTarget;
+        pendingTarget = null;
+        if (demo is null || demo.Scene.IsDisposed)
+        {
+            DisposePending();
+            Failed = true;
+            Status = "The scene closed before the model finished loading.";
+            return;
+        }
+
+        var target = demo.Scene;
+        demo.EnsureEditor();
 
         var flattened = new List<GameModelMesh>();
         foreach (var part in parts)
@@ -213,6 +228,8 @@ internal sealed class GameAssetService : IDisposable
             PartCount = parts.Length,
             Materials = pendingMaterials,
             Path = loadedFrom,
+            Label = pendingLabel,
+            Look = Look,
             Slot = nextSlot++,
             DefaultStain = pendingStain,
             AtLevelPosition = pendingAtLevelPosition,
@@ -220,15 +237,13 @@ internal sealed class GameAssetService : IDisposable
 
         pendingMaterials = new Dictionary<string, GameMaterial>(StringComparer.Ordinal);
 
-        var origin = model.AtLevelPosition ? Vector3.Zero : OriginFor(model.Slot);
         var textured = 0;
-
-        model.Root = target.CreateNode($"GameAsset '{model.Path}'");
-        model.Root.LocalPosition = origin;
+        model.Root = target.CreateNode(model.Label).MakeSelectable();
+        model.Root.LocalPosition = model.AtLevelPosition ? Vector3.Zero : OriginFor(model.Slot);
 
         foreach (var part in parts)
         {
-            var partNode = target.CreateNode($"GameAssetPart '{part.ModelPath}'");
+            var partNode = target.CreateNode($"Part '{part.ModelPath}'");
             partNode.SetParent(model.Root);
             partNode.LocalPosition = part.Translation;
             partNode.LocalRotation = part.Rotation;
@@ -236,129 +251,93 @@ internal sealed class GameAssetService : IDisposable
 
             foreach (var mesh in part.Meshes)
             {
-                var material = Flat();
-                if (UseGameMaterials && model.Materials.TryGetValue(mesh.MaterialPath, out var game))
-                {
-                    material = Build(game, model.DefaultStain);
-                    if (game.BaseColor is not null)
-                        textured++;
-                }
-
-                var node = target.Spawn(mesh.Geometry, material, default, "GameAsset", KeepCpuData);
+                var node = target.Spawn(mesh.Geometry, Flat(model.Look), default, "Mesh", KeepCpuData);
                 node.SetParent(partNode);
-                node.MakeSelectable();
                 model.Nodes.Add(node);
+                if (model.Materials.TryGetValue(mesh.MaterialPath, out var game) && game.BaseColor is not null)
+                    textured++;
             }
         }
 
+        ApplyLook(model);
         model.SetJoined(!UnjoinMeshes);
         models.Add(model);
-
-        MarkApplied();
+        demo.Track(model.Root);
+        demo.Selection.SetSingle(model.Root);
+        spawned = model;
 
         var partsSuffix = model.PartCount > 1 ? $" in {model.PartCount} parts" : string.Empty;
-        Status = textured > 0
-            ? $"Spawned {model.Nodes.Count} mesh(es){partsSuffix} from '{model.Path}', {textured} with a game texture. {models.Count} model(s) on screen."
-            : $"Spawned {model.Nodes.Count} mesh(es){partsSuffix} from '{model.Path}' with the flat tint. {models.Count} model(s) on screen.";
+        Status = model.Look.UseGameMaterials && textured > 0
+            ? $"Spawned '{model.Label}': {model.Nodes.Count} mesh(es){partsSuffix}, {textured} with a game texture."
+            : $"Spawned '{model.Label}': {model.Nodes.Count} mesh(es){partsSuffix} with the flat tint.";
     }
 
     private void RefreshMaterialsIfChanged()
     {
-        if (models.Count == 0)
-            return;
-
-        if (Distance != appliedDistance)
-        {
-            appliedDistance = Distance;
-            foreach (var model in models)
-            {
-                if (model.AtLevelPosition)
-                    continue;
-
-                var origin = OriginFor(model.Slot);
-                if (model.Root is { IsDestroyed: false })
-                    model.Root.LocalPosition = origin;
-            }
-        }
-
-        if (UnjoinMeshes != appliedUnjoinMeshes)
-        {
-            appliedUnjoinMeshes = UnjoinMeshes;
-            foreach (var model in models)
-                model.SetJoined(!UnjoinMeshes);
-        }
-
-        if (Shade == appliedShading && Tint == appliedTint && Dye == appliedDye && OverrideDye == appliedOverrideDye
-            && NormalStrength == appliedNormalStrength && DyeReference == appliedDyeReference && IgnoreSceneLight == appliedIgnoreSceneLight
-            && SpecularStrength == appliedSpecularStrength && UseGameMaterials == appliedUseGameMaterials
-            && GameMaterialPipeline.Ready == appliedPipelineReady)
-            return;
-
-        MarkApplied();
-
-        var flat = Flat();
         foreach (var model in models)
         {
-            for (var i = 0; i < model.Nodes.Count && i < model.Meshes.Length; i++)
-            {
-                var node = model.Nodes[i];
-                if (node.IsDestroyed || node.Renderer is null)
-                    continue;
-
-                node.Renderer!.Material = UseGameMaterials && model.Materials.TryGetValue(model.Meshes[i].MaterialPath, out var game)
-                    ? Build(game, model.DefaultStain)
-                    : flat;
-            }
+            if (model.Look != model.AppliedLook || GameMaterialPipeline.Ready != model.AppliedPipelineReady)
+                ApplyLook(model);
         }
     }
 
-    private void MarkApplied()
+    // A rebuilt material keeps the lighting and shadow choices made on the object since.
+    private static void ApplyLook(SpawnedModel model)
     {
-        appliedShading = Shade;
-        appliedTint = Tint;
-        appliedDye = Dye;
-        appliedOverrideDye = OverrideDye;
-        appliedNormalStrength = NormalStrength;
-        appliedDyeReference = DyeReference;
-        appliedIgnoreSceneLight = IgnoreSceneLight;
-        appliedSpecularStrength = SpecularStrength;
-        appliedUseGameMaterials = UseGameMaterials;
-        appliedDistance = Distance;
-        appliedPipelineReady = GameMaterialPipeline.Ready;
+        model.AppliedLook = model.Look;
+        model.AppliedPipelineReady = GameMaterialPipeline.Ready;
+
+        var look = model.Look;
+        var flat = Flat(look);
+        for (var i = 0; i < model.Nodes.Count && i < model.Meshes.Length; i++)
+        {
+            var node = model.Nodes[i];
+            if (node.IsDestroyed || node.Renderer is not { } renderer)
+                continue;
+
+            var material = look.UseGameMaterials && model.Materials.TryGetValue(model.Meshes[i].MaterialPath, out var game)
+                ? Build(game, model.DefaultStain, look)
+                : flat;
+
+            renderer.Material = material with
+            {
+                LightingSource = renderer.Material.LightingSource,
+                CastShadows = renderer.Material.CastShadows,
+            };
+        }
     }
 
-    private Material Flat()
-        => Shade is Shading.Unlit or Shading.UnlitDiffuse ? Material.Unlit(Tint) : Material.Lit(Tint);
-
-    private Material Build(GameMaterial game, ushort defaultStain) => Shade switch
+    // A model whose object was destroyed in the scene frees its materials.
+    private void Prune()
     {
-        Shading.Lit => game.ToLit(Tint),
-        Shading.LitDiffuse => game.ToLit(Tint, applyDiffuseColor: true),
-        Shading.Unlit => game.ToUnlit(Tint),
-        Shading.UnlitDiffuse => game.ToUnlit(Tint, applyDiffuseColor: true),
-        _ => game.ToGameShaded(EffectiveDye(defaultStain), Tint, NormalStrength, SpecularStrength, DyeReference, IgnoreSceneLight),
+        for (var i = models.Count - 1; i >= 0; i--)
+        {
+            if (models[i].Root is { IsDestroyed: false })
+                continue;
+
+            models[i].Dispose();
+            models.RemoveAt(i);
+        }
+    }
+
+    private static Material Flat(GameAssetLook look)
+        => look.Shade is Shading.Unlit or Shading.UnlitDiffuse ? Material.Unlit(look.Tint) : Material.Lit(look.Tint);
+
+    private static Material Build(GameMaterial game, ushort defaultStain, GameAssetLook look) => look.Shade switch
+    {
+        Shading.Lit => game.ToLit(look.Tint),
+        Shading.LitDiffuse => game.ToLit(look.Tint, applyDiffuseColor: true),
+        Shading.Unlit => game.ToUnlit(look.Tint),
+        Shading.UnlitDiffuse => game.ToUnlit(look.Tint, applyDiffuseColor: true),
+        _ => game.ToGameShaded(EffectiveDye(defaultStain, look), look.Tint, look.NormalStrength, look.SpecularStrength, look.DyeReference, look.IgnoreSceneLight),
     };
 
-    private Vector3? EffectiveDye(ushort defaultStain)
+    private static Vector3? EffectiveDye(ushort defaultStain, GameAssetLook look)
     {
-        if (OverrideDye)
-            return Dye;
+        if (look.OverrideDye)
+            return look.Dye;
 
         return defaultStain > 0 ? StainHelper.ColorOf(defaultStain) : null;
-    }
-
-    private Scene3D? EnsureScene()
-    {
-        if (scene is { IsDisposed: false })
-            return scene;
-
-        scene = NoireDraw3D.CreateScene("Draw3DDemo.GameAssets");
-
-        // MakeSelectable clicks need an editor.
-        scene.CreateEditor();
-
-        scene.OnPrepareFrame += _ => SubmitGameLit();
-        return scene;
     }
 
     public void Clear()
@@ -392,30 +371,10 @@ internal sealed class GameAssetService : IDisposable
 
     public void Dispose()
     {
-        var target = scene;
-        scene = null;
-        target?.Dispose();
-
         foreach (var model in models)
             model.Dispose();
 
         models.Clear();
         DisposePending();
-    }
-
-    // Every frame while GameLit is on.
-    public void SubmitGameLit()
-    {
-        if (!GameLit)
-            return;
-
-        foreach (var model in models)
-        {
-            foreach (var node in model.Nodes)
-            {
-                if (!node.IsDestroyed)
-                    NoireDraw3D.DrawGameLit(node);
-            }
-        }
     }
 }

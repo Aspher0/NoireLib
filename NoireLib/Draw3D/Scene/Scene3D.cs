@@ -1,3 +1,4 @@
+using NoireLib.Draw3D.Core;
 using System;
 using System.Collections.Generic;
 
@@ -14,6 +15,22 @@ public sealed partial class Scene3D
     private readonly List<ISceneFeature> featureScratch = new();
     private int nodeCount;
 
+    // Built on the first pick. Guarded by GraphLock.
+    internal ScenePickIndex? PickIndex;
+    internal ShadowCasterRoster? ShadowCasters { get; private set; }
+
+    internal void AddShadowCaster(SceneNode node, ShadowCasterKind kind)
+    {
+        if (kind != ShadowCasterKind.None)
+            (ShadowCasters ??= new()).Add(node, kind);
+    }
+
+    internal void RemoveShadowCaster(SceneNode node, ShadowCasterKind kind)
+    {
+        if (kind != ShadowCasterKind.None)
+            ShadowCasters?.Remove(node, kind);
+    }
+
     /// <summary>Optional scene name for diagnostics.</summary>
     public string? Name { get; set; }
 
@@ -28,6 +45,8 @@ public sealed partial class Scene3D
     /// It can fire inside a game D3D call. Touch only the scene graph, <see cref="NoireDraw3D.Im"/> and your own state.
     /// </summary>
     public event Action<FrameContext>? OnPrepareFrame;
+
+    internal bool HasFramePreparers => OnPrepareFrame != null || FeatureList.Count != 0;
 
     internal Scene3D(string? name) => Name = name;
 
@@ -97,7 +116,11 @@ public sealed partial class Scene3D
 
     internal void OnNodeAdded() => nodeCount++;
 
-    internal void OnNodeRemoved() => nodeCount--;
+    internal void OnNodeRemoved()
+    {
+        nodeCount--;
+        PickIndex?.NotifyRemoved();
+    }
 
     // A disposed scene would never free the adopted root.
     internal void AdoptRoot(SceneNode node)

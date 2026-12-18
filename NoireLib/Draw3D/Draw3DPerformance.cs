@@ -75,10 +75,35 @@ public sealed class Draw3DPerformance
     /// </summary>
     public bool BatchedObjectConstants { get; set; } = true;
 
-    // Taken once per frame. A mid-frame change never tears a pass.
-    internal readonly record struct Snapshot(bool Lod, float LodBias, float MaxDrawDistance, float MinScreenPixels, float[] LodScreenRadii, bool BatchedObjectConstants);
+    /// <summary>
+    /// Gets or sets whether a culling group (<see cref="Scene.SceneNode.CullAsGroup"/>) the game world fully hides
+    /// stops drawing, tested one to two frames late through a box larger than the group.
+    /// </summary>
+    public bool OcclusionCulling { get; set; } = true;
 
-    internal Snapshot Take() => new(Lod, MathF.Max(0.01f, LodBias), MathF.Max(0f, MaxDrawDistance), MathF.Max(0f, MinScreenPixels), lodScreenRadii, BatchedObjectConstants);
+    /// <summary>
+    /// Gets or sets how far the tested box extends past the group on every side, in world units, on top of
+    /// <see cref="OcclusionMarginDegrees"/>.
+    /// </summary>
+    public float OcclusionMarginMeters { get; set; }
+
+    /// <summary>
+    /// Gets or sets the angle, seen from the camera, the tested box extends past the group by, which is the camera
+    /// turn a hidden group survives before it could show late.
+    /// </summary>
+    public float OcclusionMarginDegrees { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether picking finds its candidates through a per-scene bounding-volume tree instead of testing
+    /// every node, the results being identical either way.
+    /// </summary>
+    public bool PickBroadPhase { get; set; } = true;
+
+    // Taken once per frame. A mid-frame change never tears a pass.
+    internal readonly record struct Snapshot(bool Lod, float LodBias, float MaxDrawDistance, float MinScreenPixels, float[] LodScreenRadii, bool BatchedObjectConstants, float OcclusionMarginMeters, float OcclusionMarginRadians);
+
+    internal Snapshot Take() => new(Lod, MathF.Max(0.01f, LodBias), MathF.Max(0f, MaxDrawDistance), MathF.Max(0f, MinScreenPixels), lodScreenRadii, BatchedObjectConstants,
+        MathF.Max(0f, OcclusionMarginMeters), Math.Clamp(OcclusionMarginDegrees, 0f, 45f) * MathF.PI / 180f);
 
     internal static int SelectLevel(float radiusPixels, int lodCount, in Snapshot s)
     {

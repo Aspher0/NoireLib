@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<title>History</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #202124; color: #e8eaed; font: 14px "Segoe UI", system-ui, sans-serif; padding: 32px 8vw; }
+  h1 { font-weight: 400; font-size: 24px; margin-bottom: 18px; display: flex; align-items: center; gap: 16px; }
+  a.clear { font-size: 13px; color: #8ab4f8; text-decoration: none; }
+  input { width: 100%; height: 38px; border-radius: 19px; border: 1px solid #5f6368; background: #303134; color: #e8eaed; padding: 0 18px; outline: none; margin-bottom: 18px; }
+  .day { color: #9aa0a6; font-size: 12px; text-transform: uppercase; letter-spacing: 1px; margin: 18px 0 6px; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 6px 8px; border-radius: 6px; }
+  .row:hover { background: #303134; }
+  .row .time { color: #9aa0a6; width: 48px; flex: none; font-size: 12px; }
+  .row img { width: 16px; height: 16px; flex: none; }
+  .row a { color: #e8eaed; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .row .url { color: #9aa0a6; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; }
+  .empty { color: #9aa0a6; }
+</style>
+</head>
+<body>
+<h1>History <a class="clear" href="noire://action/clear-history">Clear</a></h1>
+<input id="q" placeholder="Search history" autocomplete="off" oninput="render()">
+<div id="list"><span class="empty">Nothing yet.</span></div>
+<script>
+  let entries = [];
+  function favicon(url) { try { return new URL(url).origin + '/favicon.ico'; } catch { return ''; } }
+  function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
+  function render() {
+    const q = document.getElementById('q').value.toLowerCase();
+    const list = document.getElementById('list'); list.innerHTML = '';
+    let day = '';
+    const shown = entries.filter(e => !q || (e.title || '').toLowerCase().includes(q) || e.url.toLowerCase().includes(q));
+    if (!shown.length) { list.innerHTML = '<span class="empty">Nothing here.</span>'; return; }
+    for (const e of shown) {
+      const d = new Date(e.time);
+      const key = d.toDateString();
+      if (key !== day) { day = key; const h = document.createElement('div'); h.className = 'day'; h.textContent = key; list.appendChild(h); }
+      const row = document.createElement('div'); row.className = 'row';
+      row.innerHTML = `<span class="time">${d.toTimeString().slice(0, 5)}</span><img src="${favicon(e.url)}" onerror="this.style.visibility='hidden'"><a href="${esc(e.url)}">${esc(e.title || e.url)}</a><span class="url">${esc(e.url)}</span>`;
+      list.appendChild(row);
+    }
+  }
+  fetch('noire://data/history?limit=2000').then(r => r.json()).then(h => { entries = h; render(); }).catch(() => {});
+</script>
+</body>
+</html>

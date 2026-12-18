@@ -342,7 +342,7 @@ public static class NoireInteract
 
                     hoverToken = token;
                     hoverInteractor = it;
-                    hoverDraggable = true;
+                    hoverDraggable = it.IsDraggable(token);
                     hoverDistance = dist;
                     hoverWorldPoint = hp;
                     return;
@@ -354,24 +354,17 @@ public static class NoireInteract
             }
         }
 
-        var hits = NoireDraw3D.Pick(mousePos);
-        foreach (var h in hits)
-        {
-            var node = h.Node;
-            if (!node.Interactable || !node.Visible || node.Destroyed)
-                continue;
-
-            if (occlude && h.Distance > obstacleDepth + ObstacleOcclusionBias)
-                continue;
-
-            hoverToken = node;
-            hoverNode = node;
-            hoverDraggable = node.Draggable;
-            hoverDistance = h.Distance;
-            hoverTriangle = h.TriangleIndex;
-            hoverWorldPoint = rayOrigin + rayDirection * h.Distance;
+        var reach = occlude ? obstacleDepth + ObstacleOcclusionBias : float.PositiveInfinity;
+        if (!NoireDraw3D.TryPickNearest(mousePos, out var h, static n => n.ResolveInteractionOwner() != null, reach)
+            || h.Node.ResolveInteractionOwner() is not { } owner)
             return;
-        }
+
+        hoverToken = owner;
+        hoverNode = owner;
+        hoverDraggable = owner.Draggable;
+        hoverDistance = h.Distance;
+        hoverTriangle = h.TriangleIndex;
+        hoverWorldPoint = rayOrigin + rayDirection * h.Distance;
     }
 
     // The depth buffer, or the collision raycast when depth is unreadable.
@@ -467,24 +460,29 @@ public static class NoireInteract
             return;
 
         lock (SyncRoot)
-        {
-            OverlayScratch.Clear();
             OverlayScratch.AddRange(Interactors);
-        }
 
-        foreach (var it in OverlayScratch)
+        try
         {
-            if (!it.Active || it.SelfDriven)
-                continue;
+            foreach (var it in OverlayScratch)
+            {
+                if (it is IInputOnlyInteractor || !it.Active || it.SelfDriven)
+                    continue;
 
-            try
-            {
-                it.DrawOverlay(in overlayFrame);
+                try
+                {
+                    it.DrawOverlay(in overlayFrame);
+                }
+                catch (Exception ex)
+                {
+                    NoireLogger.LogError(ex, $"An interactor {it.GetType().Name} threw while drawing its render overlay.", "[Draw3D] ");
+                }
             }
-            catch (Exception ex)
-            {
-                NoireLogger.LogError(ex, $"An interactor {it.GetType().Name} threw while drawing its render overlay.", "[Draw3D] ");
-            }
+        }
+        finally
+        {
+            // The next empty frame can skip this callback altogether.
+            OverlayScratch.Clear();
         }
     }
 
@@ -631,6 +629,28 @@ public static class NoireInteract
             if (interactableCount > 0)
                 interactableCount--;
         }
+    }
+
+    internal static bool MaySubmitCustomOverlay()
+        => enabled && overlayHookRegistered && HasOverlayClients(customOnly: true);
+
+    // A multicast delegate or any other subscriber always needs the full render path.
+    internal static bool MayDrawOverlay(Action<FrameContext>? overlay)
+        => overlay != null && (overlay != DrawOverlayInteractors || HasOverlayClients(customOnly: false));
+
+    private static bool HasOverlayClients(bool customOnly)
+    {
+        lock (SyncRoot)
+        {
+            foreach (var interactor in Interactors)
+            {
+                // Never poll Active here. Gizmos draw, but do not use game lighting.
+                if (interactor is not IInputOnlyInteractor && (!customOnly || interactor is not Gizmo.NoireGizmo))
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     private static int InteractorCount()

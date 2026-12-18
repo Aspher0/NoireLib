@@ -12,9 +12,21 @@ using TerraFX.Interop.DirectX;
 
 namespace NoireLib.Draw3D.Core;
 
+// Consecutive sorted items sharing a mesh, a material and a depth role. Drawn in one instanced call when
+// Instanced, else one by one.
+internal struct DrawRun
+{
+    public int Start;          // into the sorted order
+    public int Count;
+    public bool Instanced;
+    public int InstanceStart;  // into the frame's instance upload
+}
+
 internal struct DrawItem
 {
     public Mesh? Mesh;
+    public OcclusionFilter? Occluders;
+    public int MatHash;
     public int DynStartIndex;
     public int DynIndexCount;
     public MaterialData Mat;
@@ -27,6 +39,8 @@ internal struct DrawItem
     public IReadOnlyList<ExcludeVolume>? ExcludeVolumes;
     public Vector4 OutlineColor; // w > 0 = outlined
     public float OutlineWidth;   // screen pixels
+    public bool GameLit;         // lit by the game's own lights when this frame's replay succeeds
+    public bool Injected;        // in the game's G-buffer this frame: only what the game cannot draw is drawn here
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -59,6 +73,22 @@ internal struct ObjectCBData
     public Vector4 Params3;      // G-buffer injection puts dye colour in rgb and strength in w
 }
 
+// Matches OccluderCB in Common.hlsli.
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OccluderCBData
+{
+    public const uint WorldHides = 1;
+    public const uint CharactersHide = 2;
+    public const uint ListedHide = 4;
+
+    public uint Mode;
+    public uint Count;
+    public uint CharacterStencil;
+    public uint Pad;
+    public fixed float A[OcclusionFilter.MaxVolumes * 4];
+    public fixed float B[OcclusionFilter.MaxVolumes * 4];
+}
+
 // Matches ActorCB in Common.hlsli. Each actor packs as (worldX, worldZ, radius, unused).
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct ActorCBData
@@ -79,19 +109,30 @@ internal sealed unsafe class ScenePass : IDisposable
     private GpuBuffer? frameCb;
     private GpuBuffer? objectCb;
     private GpuBuffer? actorCb;
+    private GpuBuffer? occluderCb;
     private readonly DynamicRing instanceRing = new(D3D11_BIND_FLAG.D3D11_BIND_VERTEX_BUFFER, 4096 * 80, "instance");
     private readonly DynamicRing dynVertexRing = new(D3D11_BIND_FLAG.D3D11_BIND_VERTEX_BUFFER, 16384 * 48, "dynamic-vertex");
     private readonly DynamicRing dynIndexRing = new(D3D11_BIND_FLAG.D3D11_BIND_INDEX_BUFFER, 49152 * 2, "dynamic-index");
 
     private DrawItem[] items = new DrawItem[256];
     private ulong[] keys = new ulong[256];
+
+    // Sorting moves the keys and these indices, never the items.
+    private int[] order = new int[256];
+    private DrawRun[] runs = new DrawRun[256];
+    private int runCount;
+    private uint instanceBase;
     private int itemCount;
     private int sequence;
     private uint currentCharacterStencil;
     private FrustumPlanes frustum;
+    private Matrix4x4 collectViewProj;
     private Vector3 eyePos;
     private bool collectingForMainPass;
     private long collectFrameId;
+    private FrameCBData lastFrameData; // what Execute left in the frame constant buffer
+    private OcclusionCuller? occlusion; // null when groups are not tested against the game world this pass
+    private Mesh? probeCube;
 
     // Main pass only. A render-to-texture view has no usable vertical focal length and draws full detail.
     private Draw3DPerformance.Snapshot perfSnapshot;
@@ -101,6 +142,11 @@ internal sealed unsafe class ScenePass : IDisposable
     private bool hasOutlined;
     private float maxOutlineWidth;
     private bool lastPrivateDepthWritten;
+    private int gameLitCount;
+    private int gameLitDecalCount;
+    private bool explicitCasters;
+    private bool gameLitDecals;
+    private bool gbufferItems;
 
     // Where this frame's dynamic geometry landed in the rings, for passes that replay it.
     private bool lastHasDynamic;
@@ -109,16 +155,64 @@ internal sealed unsafe class ScenePass : IDisposable
 
     public bool HasOutlinedItems => hasOutlined;
 
+    // Items of the current main pass that ask for the game's lights.
+    public int GameLitItemCount => gameLitCount;
+
+    // Decals of the current main pass lit by replaying the game's lighting.
+    public int GameLitDecalCount => gameLitDecalCount;
+
+    // Whether the last main pass drew a material that asks to cast shadows outright.
+    public bool HadExplicitCasters => explicitCasters;
+
+    // Whether the last main pass met a decal asking for the game's lights.
+    public bool HadGameLitDecals => gameLitDecals;
+
+    // Set when this frame's game-lit decals are already in the game's G-buffer: the pass leaves them out.
+    public bool GameLitDecalsInjected { get; set; }
+
+    // Whether the last main pass met a mesh asking for the game's G-buffer.
+    public bool HadGBufferItems => gbufferItems;
+
+    // The present a node must have been queued at for the G-buffer to stand in for its draw this frame. -1 = none ran.
+    public long GBufferInjectedPresent { get; set; } = -1;
+
+    // The present whose queue the frame being drawn holds. A mesh queued then (a shadow caster, the G-buffer, the
+    // occlusion) draws at the pose it was queued with: anything moved after the queue, a gizmo drag included, would
+    // otherwise show its outline, its replayed light and its own shadow a frame apart.
+    public long FramePosePresent { get; set; } = -1;
+
+    // The last main pass met a node carrying a light, culled or not.
+    public bool HadLights => lightsSeen;
+
+    private bool lightsSeen;
+
+    // Set while the G-buffer injection runs: a mesh it did not draw this frame, newly spawned, is left out of the
+    // frame rather than drawn another way.
+    public bool HoldUninjected { get; set; }
+
     // Whether an item of the last main pass resolved to see-through, snapshot or not.
     public bool LastWantedOpaqueDepth { get; private set; }
 
     // Whether an item of the last main pass occluded against the snapshot.
     public bool LastUsedOpaqueDepth { get; private set; }
 
-    // The snapshot when the item sees through surfaces drawn after the opaque pass and a snapshot exists, else the full depth.
-    internal static nint OcclusionSrv(in MaterialData mat, TranslucentOcclusion fallback, nint sceneDepthSrv, nint opaqueDepthSrv, ref bool wanted, ref bool used)
+    // The scene depth as the water pass ended (t7), or 0. On a water texel, what the game drew nearer than this
+    // after the water occludes with the full depth; the rest reads the opaque copy.
+    public nint WaterSurfaceDepthSrv { get; set; }
+
+    // What the item occludes against: t0 everywhere, t6 on the texels the stencil marks as water. SeeThrough reads
+    // the snapshot on both, Occlude the full depth on both, SeeThroughWater the full depth with the snapshot on water.
+    // Without a snapshot the full depth stands in and the item asks for one.
+    internal static nint OcclusionSrv(in MaterialData mat, TranslucentOcclusion fallback, nint sceneDepthSrv, nint opaqueDepthSrv, ref bool wanted, ref bool used, out nint waterSrv)
+        => OcclusionSrv(in mat, fallback, sceneDepthSrv, opaqueDepthSrv, 0, ref wanted, ref used, out waterSrv, out _);
+
+    // surfaceSrv is the water-surface depth (t7), bound only where the full depth is read with the copy on water.
+    internal static nint OcclusionSrv(in MaterialData mat, TranslucentOcclusion fallback, nint sceneDepthSrv, nint opaqueDepthSrv, nint waterSurfaceSrv, ref bool wanted, ref bool used, out nint waterSrv, out nint surfaceSrv)
     {
-        if ((mat.Translucent ?? fallback) != TranslucentOcclusion.SeeThrough)
+        var mode = mat.Translucent ?? fallback;
+        waterSrv = sceneDepthSrv;
+        surfaceSrv = 0;
+        if (mode == TranslucentOcclusion.Occlude)
             return sceneDepthSrv;
 
         wanted = true;
@@ -126,7 +220,12 @@ internal sealed unsafe class ScenePass : IDisposable
             return sceneDepthSrv;
 
         used = true;
-        return opaqueDepthSrv;
+        waterSrv = opaqueDepthSrv;
+        if (mode == TranslucentOcclusion.SeeThrough)
+            return opaqueDepthSrv;
+
+        surfaceSrv = waterSurfaceSrv;
+        return sceneDepthSrv;
     }
 
     public int CountTopSurfaceDecals()
@@ -174,19 +273,25 @@ internal sealed unsafe class ScenePass : IDisposable
     private Vector4 objectCbParams0;
     private Vector4 objectCbParams1;
     private Vector4 objectCbParams2;
+    private Vector4 objectCbParams3;
+    private Vector4 objectCbOccludedFade;
 
     public int DynamicVertexBudget => MaxDynamicVertices - DynVertices.Count;
 
-    public void BeginCollect(in FrameContext frame, bool mainPass)
+    public void BeginCollect(in FrameContext frame, bool mainPass, OcclusionCuller? occlusionCuller = null)
     {
+        occlusion = occlusionCuller;
         itemCount = 0;
         sequence = 0;
         frustum = FrustumPlanes.FromViewProj(frame.ViewProj);
+        collectViewProj = frame.ViewProj;
         eyePos = frame.EyePos;
         collectingForMainPass = mainPass;
         collectFrameId = frame.FrameId;
         hasOutlined = false;
         maxOutlineWidth = 0f;
+        gameLitCount = 0;
+        gameLitDecalCount = 0;
 
         perfSnapshot = NoireDraw3D.Performance.Take();
         projFocalY = frame.Proj.M22;
@@ -194,6 +299,10 @@ internal sealed unsafe class ScenePass : IDisposable
         perfApplicable = mainPass && !frame.UsedFallbackCamera && projFocalY is > 0.1f and < 20f;
         if (mainPass)
         {
+            explicitCasters = false;
+            gameLitDecals = false;
+            gbufferItems = false;
+            lightsSeen = false;
             DynVertices.Clear();
             DynIndices.Clear();
             KeyedTextures.Clear();
@@ -217,6 +326,9 @@ internal sealed unsafe class ScenePass : IDisposable
         if (!node.Visible || node.Destroyed)
             return;
 
+        if (collectingForMainPass && node.Light != null)
+            lightsSeen = true;
+
         // Already drawn by the G-buffer injection this frame. Its children were not submitted and still draw.
         if (collectingForMainPass && node.GameLitFrameId == collectFrameId)
         {
@@ -224,6 +336,22 @@ internal sealed unsafe class ScenePass : IDisposable
                 CollectNode(skipped, stats, depthAvailable);
 
             return;
+        }
+
+        if (node.CullAsGroup && node.TryGetGroupBounds(out var groupSphere, out var groupBox))
+        {
+            if (!frustum.Intersects(groupSphere))
+            {
+                stats.CulledItems++;
+                return;
+            }
+
+            if (occlusion != null && !node.GroupShowsThroughWorld && !occlusion.Test(node, in groupBox, eyePos, perfSnapshot.OcclusionMarginMeters, perfSnapshot.OcclusionMarginRadians))
+            {
+                stats.CulledItems++;
+                stats.OccludedGroups++;
+                return;
+            }
         }
 
         var renderer = node.Renderer;
@@ -235,14 +363,42 @@ internal sealed unsafe class ScenePass : IDisposable
             {
                 stats.DisposedAssetDraws++;
             }
-            else if (!MaterialData.TryFrom(material, out var mat))
+            else if (!renderer.TryGetDrawData(out var mat, out var matHash))
             {
                 stats.DisposedAssetDraws++;
             }
             else
             {
-                var world = node.ResolveWorld();
-                AddMeshItem(mesh, mat, material.Texture, world, renderer.Tint * material.Color, node.Layer, renderer.CastsIntoPrivateDepth, stats, depthAvailable, renderer.ExcludeVolumes, renderer.OutlineColor, renderer.OutlineWidthPixels);
+                if (collectingForMainPass && material.CastShadows == true)
+                    explicitCasters = true;
+
+                // In the game's G-buffer this frame: the game draws and lights it, this pass draws the rest.
+                var injected = false;
+                if (collectingForMainPass && WantsGBuffer(in mat))
+                {
+                    gbufferItems = true;
+                    injected = node.GBufferPresent >= 0 && node.GBufferPresent == GBufferInjectedPresent;
+                    if (!injected && HoldUninjected)
+                    {
+                        foreach (var child in node.Children)
+                            CollectNode(child, stats, depthAvailable);
+                        return;
+                    }
+                }
+
+                if (collectingForMainPass && WantsDecalInjection(in mat))
+                {
+                    gameLitDecals = true;
+                    if (GameLitDecalsInjected)
+                    {
+                        foreach (var child in node.Children)
+                            CollectNode(child, stats, depthAvailable);
+                        return;
+                    }
+                }
+
+                var world = node.TryGetFramePose(FramePosePresent, out var framePose) ? framePose : node.ResolveDrawWorld();
+                AddMeshItem(mesh, mat, material.Texture, world, renderer.Tint * material.Color, node.Layer, renderer.CastsIntoPrivateDepth, stats, depthAvailable, renderer.ExcludeVolumes, renderer.OutlineColor, renderer.OutlineWidthPixels, matHash, renderer.Occlusion, injected);
             }
         }
 
@@ -250,9 +406,11 @@ internal sealed unsafe class ScenePass : IDisposable
             CollectNode(child, stats, depthAvailable);
     }
 
-    public void AddMeshItem(Mesh mesh, in MaterialData mat, GpuTexture? texture, in Matrix4x4 world, Vector4 color, int layer, bool castsDepth, RenderStats stats, bool depthAvailable, IReadOnlyList<ExcludeVolume>? excludeVolumes = null, Vector4 outlineColor = default, float outlineWidth = 0f)
+    public void AddMeshItem(Mesh mesh, in MaterialData mat, GpuTexture? texture, in Matrix4x4 world, Vector4 color, int layer, bool castsDepth, RenderStats stats, bool depthAvailable, IReadOnlyList<ExcludeVolume>? excludeVolumes = null, Vector4 outlineColor = default, float outlineWidth = 0f, int matHash = 0, OcclusionFilter? occluders = null, bool injected = false)
     {
-        if (!depthAvailable && ShouldHideWithoutDepth(mat))
+        TouchFilter(occluders);
+
+        if ((!depthAvailable && ShouldHideWithoutDepth(mat)) || (color.W <= 0f && outlineColor.W <= 0f && mat.DecalOutlineColor.W <= 0f))
         {
             stats.CulledItems++;
             return;
@@ -266,6 +424,14 @@ internal sealed unsafe class ScenePass : IDisposable
         }
 
         var distance = Vector3.Distance(bounds.Center, eyePos);
+
+        // Wholly past the end of its fade. The shader fades by view depth, which clip w is.
+        if (mat.Occlusion.W > mat.Occlusion.Z
+            && Vector4.Transform(new Vector4(bounds.Center, 1f), collectViewProj).W - bounds.Radius >= mat.Occlusion.W)
+        {
+            stats.CulledItems++;
+            return;
+        }
 
         var drawMesh = mesh;
         if (perfApplicable)
@@ -297,30 +463,162 @@ internal sealed unsafe class ScenePass : IDisposable
             maxOutlineWidth = MathF.Max(maxOutlineWidth, outlineWidth);
         }
 
+        var decal = mat.Domain == MaterialDomain.GroundDecal;
+        // An injected mesh goes through the replay only for the part the world hides, which the game never lights.
+        var gameLit = collectingForMainPass
+                      && (injected ? mat.Occlusion.X > 0f && WantsGameLight(in mat) : decal ? WantsDecalReplay(in mat) : WantsGameLight(in mat));
+        if (gameLit && decal)
+            gameLitDecalCount++;
+        else if (gameLit)
+            gameLitCount++;
+
         Append(new DrawItem
         {
             Mesh = drawMesh,
+            Occluders = occluders,
+            MatHash = matHash,
             Mat = mat,
             Color = color,
             World = world,
-            WritesPrivateDepth = mat.Bucket == 0 && castsDepth,
+            WritesPrivateDepth = mat.Bucket == 0 && castsDepth && !injected,
             BoundsCenter = bounds.Center,
             BoundsRadius = bounds.Radius,
             EyeDistance = distance,
             ExcludeVolumes = excludeVolumes,
             OutlineColor = outlineColor,
             OutlineWidth = outlineWidth,
+            GameLit = gameLit,
+            Injected = injected,
         }, layer, distance);
         stats.VisibleItems++;
     }
 
-    // The range must already be appended to DynVertices and DynIndices.
-    public void AddDynamicItem(int startIndex, int indexCount, in MaterialData mat, Vector4 color, in Matrix4x4 world, int layer, Vector3 center, float radius, RenderStats stats, bool depthAvailable)
+    internal static LightingSource ResolveLighting(in MaterialData mat)
+        => mat.Lighting ?? (mat.CustomPipeline == GameMaterialPipeline.Name ? NoireDraw3D.Lighting.GameAssetSource : NoireDraw3D.Lighting.Source);
+
+    // Materials with a G-buffer encoding. Unlit ones only when they ask themselves.
+    internal static bool HasGameEncoding(in MaterialData mat) => HasGameEncoding(mat.Domain, mat.Lighting, mat.CustomPipeline);
+
+    internal static bool HasGameEncoding(MaterialDomain domain, LightingSource? lighting, string? pipeline)
+        => pipeline == null
+            ? domain == MaterialDomain.Lit || (domain == MaterialDomain.Unlit && lighting.HasValue)
+            : pipeline is GltfPbrPipeline.Name or GameMaterialPipeline.Name;
+
+    // Decals painted into the game's own albedo, lit by the game with the surface under them. An additive decal stays a glow.
+    internal static bool WantsDecalInjection(in MaterialData mat)
+        => mat.Domain == MaterialDomain.GroundDecal
+           && mat.Blend != BlendMode.Additive
+           && ResolveLighting(in mat) == LightingSource.GameGBuffer;
+
+    // Decals lit by replaying the game's lighting over its surface: GameReplay, and GameGBuffer when not painted in.
+    internal static bool WantsDecalReplay(in MaterialData mat)
+        => mat.Domain == MaterialDomain.GroundDecal
+           && mat.Blend != BlendMode.Additive
+           && ResolveLighting(in mat) != LightingSource.Own;
+
+    // A mesh the game drew in its G-buffer still needs this pass for a colour above 1 (a hover highlight) or the part
+    // the world hides at the material's hidden opacity.
+    internal static bool NeedsCompanion(in DrawItem item)
+        => item.Color.X > 1f || item.Color.Y > 1f || item.Color.Z > 1f || item.Mat.Occlusion.X > 0f;
+
+    // Meshes the game draws into its own G-buffer: opaque ones, and translucent ones as a faded pattern. A glow and a
+    // glTF material's PBR maps only survive the replay.
+    internal static bool WantsGBuffer(in MaterialData mat)
+        => (mat.Bucket == 0 || (mat.Bucket == 2 && mat.Blend == BlendMode.Premultiplied))
+           && ResolveLighting(in mat) == LightingSource.GameGBuffer && HasGameEncoding(in mat)
+           && mat.CustomPipeline != GltfPbrPipeline.Name;
+
+    // Opaque meshes lit by the replay: the game's ambient occlusion is computed with their depth and normals
+    // (GameAoMerge). Translucent and additive ones stay out, as the game's own translucent surfaces do.
+    internal static bool WantsAoMerge(in MaterialData mat)
+        => mat.Bucket == 0 && mat.Blend != BlendMode.Additive && WantsGameLight(in mat) && !WantsGBuffer(in mat);
+
+    // Lit by replaying the game's lighting: GameReplay, and GameGBuffer where the G-buffer cannot take the material
+    // or did not run this frame.
+    internal static bool WantsGameLight(in MaterialData mat)
+        => mat.Bucket != 1 && ResolveLighting(in mat) != LightingSource.Own && HasGameEncoding(in mat);
+
+    // Hands the game-lit decals of this main pass to the replay's decal layer.
+    public void CollectGameLitDecals(RouteAReplay replay)
     {
+        if (gameLitDecalCount == 0)
+            return;
+
+        for (var i = 0; i < itemCount; i++)
+        {
+            ref var item = ref items[i];
+            if (item.GameLit && item.Mesh != null && item.Mat.Bucket == 1)
+                replay.AddDecal(new RouteAReplay.DecalItem(item.Mesh, item.World, item.Color, item.Mat, item.ExcludeVolumes));
+        }
+    }
+
+    // Hands the game-lit items of this main pass to the replay, which draws them into its G-buffer. Opaque and
+    // translucent items light separately. Immediate-mode geometry needs UploadDynamic first. Returns how many were
+    // handed over.
+    public int CollectGameLit(RouteAReplay replay, bool translucent)
+    {
+        if (gameLitCount == 0)
+            return 0;
+
+        var count = 0;
+        for (var i = 0; i < itemCount; i++)
+        {
+            ref var item = ref items[i];
+            if (!item.GameLit || item.Mat.Bucket == 1 || (item.Mat.Bucket == 2) != translucent)
+                continue;
+
+            if (item.Mesh == null && !lastHasDynamic)
+                continue;
+
+            count++;
+
+            var kind = item.Mat.CustomPipeline switch
+            {
+                GltfPbrPipeline.Name => RouteAReplay.Kind.Gltf,
+                GameMaterialPipeline.Name => RouteAReplay.Kind.GameAsset,
+                _ => RouteAReplay.Kind.Lit,
+            };
+
+            // Game materials: Params0 = dye, Params2 = normal strength, specular strength, dye reference.
+            var geometry = item.Mesh != null
+                ? RouteAReplay.Geometry.Of(item.Mesh)
+                : new RouteAReplay.Geometry((nint)dynVertexRing.Buffer, lastDynVbOffset, (nint)dynIndexRing.Buffer, lastDynIbOffset, DXGI_FORMAT.DXGI_FORMAT_R16_UINT, (uint)item.DynIndexCount, (uint)item.DynStartIndex);
+            replay.Add(new RouteAReplay.Item(
+                geometry,
+                item.World,
+                item.Color,
+                item.Mat.Textured ? item.Mat.TexSrv : 0,
+                item.Mat.AuxSrv0,
+                item.Mat.AuxSrv1,
+                kind,
+                kind == RouteAReplay.Kind.Lit ? Vector4.Zero : item.Mat.Params0,
+                item.Mat.SurfaceParams,
+                item.Mat.Cull));
+        }
+
+        return count;
+    }
+
+    // The range must already be appended to DynVertices and DynIndices.
+    // Keeps a filter's listed objects refreshed for as long as something draws with it.
+    private void TouchFilter(OcclusionFilter? filter)
+    {
+        if (filter == null)
+            return;
+
+        if (collectFrameId - filter.LastDrawnFrame > 120)
+            Scene.OcclusionFilterService.Register(filter);
+        filter.LastDrawnFrame = collectFrameId;
+    }
+
+    public void AddDynamicItem(int startIndex, int indexCount, in MaterialData mat, Vector4 color, in Matrix4x4 world, int layer, Vector3 center, float radius, RenderStats stats, bool depthAvailable, OcclusionFilter? occluders = null)
+    {
+        TouchFilter(occluders);
+
         if (indexCount == 0)
             return;
 
-        if (!depthAvailable && ShouldHideWithoutDepth(mat))
+        if ((!depthAvailable && ShouldHideWithoutDepth(mat)) || color.W <= 0f)
         {
             stats.CulledItems++;
             return;
@@ -330,6 +628,7 @@ internal sealed unsafe class ScenePass : IDisposable
         Append(new DrawItem
         {
             Mesh = null,
+            Occluders = occluders,
             DynStartIndex = startIndex,
             DynIndexCount = indexCount,
             Mat = mat,
@@ -403,8 +702,11 @@ internal sealed unsafe class ScenePass : IDisposable
 
         var bucket = item.Mat.Bucket;
         var depthQ = SortKey.QuantizeDistance(distance);
-        var pipelineId = (byte)(((int)item.Mat.Domain << 2) | (item.Mat.Textured ? 1 : 0) | (item.Mat.CustomPipeline != null ? 2 : 0));
-        var materialId = (ushort)(item.Mat.GetHashCode() & 0xFFFF);
+        var pipelineId = (byte)(((int)item.Mat.Domain << 2) | (item.Mat.Textured ? 1 : 0) | (item.Mat.CustomPipeline != null ? 2 : 0) | (item.GameLit ? 0x40 : 0));
+        // The mesh takes part so draws sharing a mesh and a material sort next to each other and batch.
+        var meshHash = item.Mesh != null ? System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(item.Mesh) * 397 : 0;
+        var matHash = item.MatHash != 0 ? item.MatHash : item.Mat.GetHashCode();
+        var materialId = (ushort)((matHash ^ meshHash) & 0xFFFF);
 
         // Opaque: state-grouped. Decal: layer then creation order. Transparent: back-to-front unless opted into batching.
         ulong key = bucket switch
@@ -422,34 +724,11 @@ internal sealed unsafe class ScenePass : IDisposable
         sequence++;
     }
 
-    // The caller holds the StateGuard.
-    public void Execute(
-        RenderDevice device,
-        ID3D11DeviceContext* ctx,
-        in FrameContext frame,
-        RenderTarget sceneRt,
-        DepthTarget privateDepth,
-        ID3D11ShaderResourceView* sceneDepthSrv,
-        ID3D11ShaderResourceView* opaqueDepthSrv,
-        TranslucentOcclusion translucentOcclusion,
-        ID3D11ShaderResourceView* worldHeightSrv,
-        ID3D11ShaderResourceView* sceneStencilSrv,
-        uint characterStencil,
-        float topSurfaceThreshold,
-        Vector4 worldHeightRegion,
-        Vector4 depthCal,
-        ShaderLibrary shaders,
-        StateCache cache,
-        RenderStats stats,
-        bool wireframe,
-        Draw3DLighting lighting)
+    // The frame's immediate-mode geometry, written once per main pass: before the replay draws it, or by Execute.
+    public void UploadDynamic(RenderDevice device, ID3D11DeviceContext* ctx)
     {
-        EnsureBuffers(device);
-        currentCharacterStencil = sceneStencilSrv != null ? characterStencil : 0u; // 0 skips the stencil test
-
-        Array.Sort(keys, items, 0, itemCount);
-
-        instanceRing.BeginFrame();
+        if (dynamicUploadedFor == collectFrameId && collectingForMainPass)
+            return;
 
         uint dynVbOffset = 0, dynIbOffset = 0;
         var hasDynamic = collectingForMainPass && DynVertices.Count > 0 && DynIndices.Count > 0;
@@ -475,6 +754,157 @@ internal sealed unsafe class ScenePass : IDisposable
         lastHasDynamic = hasDynamic;
         lastDynVbOffset = dynVbOffset;
         lastDynIbOffset = dynIbOffset;
+        dynamicUploadedFor = collectingForMainPass ? collectFrameId : -1;
+    }
+
+    private long dynamicUploadedFor = -1;
+
+    // Groups the sorted items into runs and uploads every instance of the frame in one write.
+    private void BuildRuns(RenderDevice device, ID3D11DeviceContext* ctx, ShaderLibrary shaders)
+    {
+        runCount = 0;
+        slotCount = 0;
+        var instanceTotal = 0;
+
+        var i0 = 0;
+        while (i0 < itemCount)
+        {
+            ref var item = ref items[order[i0]];
+            var batchable = item.Mesh != null && !item.Injected && item.Mat.Domain != MaterialDomain.GroundDecal
+                            && (item.Mat.CustomPipeline == null || shaders.SupportsInstancing(item.Mat.CustomPipeline));
+            var run = 1;
+            if (batchable)
+            {
+                while (i0 + run < itemCount)
+                {
+                    ref var next = ref items[order[i0 + run]];
+                    if (!ReferenceEquals(next.Mesh, item.Mesh) || next.WritesPrivateDepth != item.WritesPrivateDepth || next.GameLit != item.GameLit
+                        || !ReferenceEquals(next.Occluders, item.Occluders)
+                        || next.MatHash != item.MatHash || !next.Mat.Equals(item.Mat))
+                        break;
+
+                    run++;
+                }
+            }
+
+            var instanced = run > 1 || (batchable && perfSnapshot.BatchedObjectConstants);
+            if (runCount == runs.Length)
+                Array.Resize(ref runs, runs.Length * 2);
+            runs[runCount++] = new DrawRun { Start = i0, Count = run, Instanced = instanced, InstanceStart = instanced ? instanceTotal : -1 };
+
+            if (instanced)
+            {
+                if (instanceScratch.Length < instanceTotal + run)
+                    Array.Resize(ref instanceScratch, Math.Max(instanceTotal + run, instanceScratch.Length * 2));
+                for (var k = 0; k < run; k++)
+                {
+                    ref var member = ref items[order[i0 + k]];
+                    instanceScratch[instanceTotal + k] = InstanceData.From(in member.World, member.Color);
+                }
+
+                instanceTotal += run;
+            }
+
+            i0 += run;
+        }
+
+        instanceBase = 0;
+        if (instanceTotal > 0)
+        {
+            instanceRing.BeginFrame();
+            bool written;
+            fixed (InstanceData* inst = instanceScratch)
+                written = instanceRing.TryWrite(device, ctx, inst, (uint)(instanceTotal * sizeof(InstanceData)), (uint)sizeof(InstanceData), out instanceBase);
+
+            // Without the upload every item draws on its own.
+            if (!written)
+            {
+                for (var r = 0; r < runCount; r++)
+                    runs[r].Instanced = false;
+            }
+        }
+
+        // An instanced run is one draw. Any other run is one draw per item.
+        for (var r = 0; r < runCount; r++)
+            slotCount += runs[r].Instanced ? 1 : runs[r].Count;
+    }
+
+    private int slotCount;
+    private int slotRun;
+    private int slotWithin;
+
+    private int DrawSlots()
+    {
+        slotRun = 0;
+        slotWithin = 0;
+        return slotCount;
+    }
+
+    // The slots come in order, once each. Returns the position of the slot's first item in the sorted order.
+    private int SlotItem(int slot, out int run, out bool instanced, out int instanceStart)
+    {
+        ref var drawRun = ref runs[slotRun];
+        instanced = drawRun.Instanced;
+        instanceStart = drawRun.InstanceStart;
+        if (instanced)
+        {
+            run = drawRun.Count;
+            slotRun++;
+            return drawRun.Start;
+        }
+
+        run = 1;
+        var position = drawRun.Start + slotWithin;
+        if (++slotWithin >= drawRun.Count)
+        {
+            slotWithin = 0;
+            slotRun++;
+        }
+
+        return position;
+    }
+
+    // The caller holds the StateGuard.
+    public void Execute(
+        RenderDevice device,
+        ID3D11DeviceContext* ctx,
+        in FrameContext frame,
+        RenderTarget sceneRt,
+        DepthTarget privateDepth,
+        ID3D11ShaderResourceView* sceneDepthSrv,
+        ID3D11ShaderResourceView* opaqueDepthSrv,
+        TranslucentOcclusion translucentOcclusion,
+        ID3D11ShaderResourceView* worldHeightSrv,
+        ID3D11ShaderResourceView* sceneStencilSrv,
+        uint characterStencil,
+        float topSurfaceThreshold,
+        Vector4 worldHeightRegion,
+        Vector4 depthCal,
+        ShaderLibrary shaders,
+        StateCache cache,
+        RenderStats stats,
+        bool wireframe,
+        Draw3DLighting lighting,
+        ID3D11ShaderResourceView* gameLitSrv = null,
+        ID3D11ShaderResourceView* gameLitTranslucentSrv = null,
+        ID3D11ShaderResourceView* gameLitDecalSrv = null,
+        bool holdGameLit = false)
+    {
+        EnsureBuffers(device);
+        currentCharacterStencil = sceneStencilSrv != null ? characterStencil : 0u; // 0 skips the stencil test
+
+        if (order.Length < items.Length)
+            order = new int[items.Length];
+        for (var i = 0; i < itemCount; i++)
+            order[i] = i;
+        Array.Sort(keys, order, 0, itemCount);
+
+        BuildRuns(device, ctx, shaders);
+
+        UploadDynamic(device, ctx);
+        var hasDynamic = lastHasDynamic;
+        var dynVbOffset = lastDynVbOffset;
+        var dynIbOffset = lastDynIbOffset;
 
         // DepthUv.zw must match the reversed-Z column rebuilt in NoireDraw3D.RenderMainScene.
         var frameData = new FrameCBData
@@ -490,9 +920,10 @@ internal sealed unsafe class ScenePass : IDisposable
             LightDirIntensity = new Vector4(Vector3.Normalize(lighting.LightDirection), lighting.LightIntensity),
             LightColor = new Vector4(lighting.LightColor, 0f),
             WorldHeightRegion = worldHeightSrv != null ? worldHeightRegion : Vector4.Zero,
-            DepthJitter = NoireDraw3D.DepthSampleJitterUv,
+            DepthJitter = new Vector4(NoireDraw3D.DepthSampleJitterUv.X, NoireDraw3D.DepthSampleJitterUv.Y, sceneStencilSrv != null ? NoireDraw3D.WaterStencilBits : 0u, WaterSurfaceDepthSrv != 0 ? 1f : 0f),
         };
         frameCb!.UpdateConstant(ctx, in frameData);
+        lastFrameData = frameData;
 
         var hasOpaque = false;
         var hasDepthWrites = false;
@@ -533,8 +964,15 @@ internal sealed unsafe class ScenePass : IDisposable
         ctx->PSSetConstantBuffers(1, 1, &ocb);
         var acb = actorCb!.Buffer;
         ctx->PSSetConstantBuffers(2, 1, &acb); // b2: decal actor exclusion volumes
+        var occ = occluderCb!.Buffer;
+        ctx->PSSetConstantBuffers(3, 1, &occ); // b3: which game surfaces may hide a material
+        UploadOccluders(ctx, null, null);
+        OcclusionFilter? curFilter = null;
+        OccluderVolume[]? curVolumes = null;
         ctx->PSSetShaderResources(2, 1, &worldHeightSrv); // t2: collision height map (null = off)
         ctx->PSSetShaderResources(3, 1, &sceneStencilSrv); // t3: game stencil (null = off)
+        if (gameLitSrv != null)
+            ctx->PSSetShaderResources(8, 1, &gameLitSrv);  // t8: the game-lit colour
         var pointClamp = cache.GetSampler(device, SamplerKey.PointClamp);
         ctx->PSSetSamplers(0, 1, &pointClamp);
         var linearWrap = cache.GetSampler(device, SamplerKey.LinearWrap);
@@ -549,49 +987,57 @@ internal sealed unsafe class ScenePass : IDisposable
         nint curTexture = -1;
         nint curAux0 = -1;
         nint curAux1 = -1;
-        nint curDepthSrv = -1;
+        nint curWaterSrv = -1, curDepthSrv = -1, curSurfaceSrv = -1;
         Mesh? curMesh = null;
         var dynBound = false;
 
         foreach (var tex in KeyedTextures)
-            tex.AcquireSync();
+            tex.Refresh(ctx);
 
         objectCbCacheValid = false;
         var wantedOpaqueDepth = false;
         var usedOpaqueDepth = false;
+        var litTranslucentBound = false;
+        var litDecalBound = false;
 
-        var i0 = 0;
-        while (i0 < itemCount)
+        for (int slot = 0, slots = DrawSlots(); slot < slots; slot++)
         {
-            ref var item = ref items[i0];
+            var i0 = SlotItem(slot, out var run, out var instanced, out var instanceStart);
+            ref var item = ref items[order[i0]];
             var bucket = item.Mat.Bucket;
 
             // A decal's box is its SDF volume.
             if (wireframe && item.Mat.Domain == MaterialDomain.GroundDecal)
-            {
-                i0++;
                 continue;
-            }
 
-            var batchable = item.Mesh != null && item.Mat.Domain != MaterialDomain.GroundDecal && item.Mat.CustomPipeline == null;
-            var run = 1;
-            if (batchable)
+            // Decals and translucent items read the colour of their own layer.
+            if (bucket == 1 && !litDecalBound && gameLitDecalSrv != null)
             {
-                while (i0 + run < itemCount
-                       && ReferenceEquals(items[i0 + run].Mesh, item.Mesh)
-                       && items[i0 + run].Mat.Equals(item.Mat)
-                       && items[i0 + run].WritesPrivateDepth == item.WritesPrivateDepth)
-                    run++;
+                ctx->PSSetShaderResources(8, 1, &gameLitDecalSrv);
+                litDecalBound = true;
             }
 
-            var instanced = run > 1 || (batchable && perfSnapshot.BatchedObjectConstants);
+            if (bucket == 2 && !litTranslucentBound && gameLitTranslucentSrv != null)
+            {
+                ctx->PSSetShaderResources(8, 1, &gameLitTranslucentSrv);
+                litTranslucentBound = true;
+            }
 
-            var pipeline = item.Mat.CustomPipeline != null
-                ? shaders.GetCustom(device, item.Mat.CustomPipeline)
-                : shaders.GetStandard(device, item.Mat.Domain, item.Mat.Textured, instanced, opaqueDomain: bucket == 0);
+            var layerSrv = bucket switch { 0 => gameLitSrv, 1 => litDecalBound ? gameLitDecalSrv : null, _ => gameLitTranslucentSrv };
+            var gameLit = item.GameLit && layerSrv != null;
+            if (item.GameLit && !gameLit && holdGameLit && !item.Injected)
+                continue;
+
+            if (item.Injected && !NeedsCompanion(in item))
+                continue;
+
+            var pipeline = item.Injected
+                ? shaders.GetInjectedCompanion(device, gameLit)
+                : item.Mat.CustomPipeline != null
+                ? gameLit ? shaders.GetCustomGameLit(device, item.Mat.CustomPipeline, instanced) : shaders.GetCustom(device, item.Mat.CustomPipeline, instanced)
+                : shaders.GetStandard(device, item.Mat.Domain, item.Mat.Textured, instanced, opaqueDomain: bucket == 0, gameLit);
             if (pipeline == null)
             {
-                i0 += run;
                 continue;
             }
 
@@ -645,14 +1091,30 @@ internal sealed unsafe class ScenePass : IDisposable
                 dynBound = false;
             }
 
+            var filter = item.Occluders;
+            var volumes = filter?.Resolved;
+            if (!ReferenceEquals(filter, curFilter) || !ReferenceEquals(volumes, curVolumes))
+            {
+                UploadOccluders(ctx, filter, volumes);
+                curFilter = filter;
+                curVolumes = volumes;
+            }
+
             // Sampling a null SRV returns 0: fully visible.
+            nint wantWaterSrv = 0, wantSurfaceSrv = 0;
             var wantDepthSrv = item.Mat.Depth == DepthMode.Ignore && item.Mat.Domain != MaterialDomain.GroundDecal
                 ? null
-                : (ID3D11ShaderResourceView*)OcclusionSrv(in item.Mat, translucentOcclusion, (nint)sceneDepthSrv, (nint)opaqueDepthSrv, ref wantedOpaqueDepth, ref usedOpaqueDepth);
-            if ((nint)wantDepthSrv != curDepthSrv)
+                : (ID3D11ShaderResourceView*)OcclusionSrv(in item.Mat, translucentOcclusion, (nint)sceneDepthSrv, (nint)opaqueDepthSrv, WaterSurfaceDepthSrv, ref wantedOpaqueDepth, ref usedOpaqueDepth, out wantWaterSrv, out wantSurfaceSrv);
+            if ((nint)wantDepthSrv != curDepthSrv || wantWaterSrv != curWaterSrv || wantSurfaceSrv != curSurfaceSrv)
             {
                 ctx->PSSetShaderResources(0, 1, &wantDepthSrv);
+                var waterSrvs = stackalloc ID3D11ShaderResourceView*[2];
+                waterSrvs[0] = (ID3D11ShaderResourceView*)wantWaterSrv;
+                waterSrvs[1] = (ID3D11ShaderResourceView*)wantSurfaceSrv;
+                ctx->PSSetShaderResources(6, 2, waterSrvs);
                 curDepthSrv = (nint)wantDepthSrv;
+                curWaterSrv = wantWaterSrv;
+                curSurfaceSrv = wantSurfaceSrv;
             }
 
             if (item.Mat.Textured && item.Mat.TexSrv != curTexture)
@@ -687,7 +1149,6 @@ internal sealed unsafe class ScenePass : IDisposable
                     if (vb == null)
                     {
                         stats.DisposedAssetDraws++;
-                        i0 += run;
                         continue;
                     }
 
@@ -706,7 +1167,6 @@ internal sealed unsafe class ScenePass : IDisposable
             {
                 if (!hasDynamic)
                 {
-                    i0 += run;
                     continue;
                 }
 
@@ -727,27 +1187,14 @@ internal sealed unsafe class ScenePass : IDisposable
 
             if (instanced)
             {
-                if (instanceScratch.Length < run)
-                    Array.Resize(ref instanceScratch, Math.Max(run, instanceScratch.Length * 2));
-                for (var k = 0; k < run; k++)
-                    instanceScratch[k] = InstanceData.From(in items[i0 + k].World, items[i0 + k].Color);
-
-                uint instOffset;
-                fixed (InstanceData* inst = instanceScratch)
-                {
-                    if (!instanceRing.TryWrite(device, ctx, inst, (uint)(run * sizeof(InstanceData)), (uint)sizeof(InstanceData), out instOffset))
-                    {
-                        i0 += run;
-                        continue;
-                    }
-                }
-
+                var instOffset = instanceBase + (uint)(instanceStart * sizeof(InstanceData));
                 var instVb = instanceRing.Buffer;
                 uint instStride = (uint)sizeof(InstanceData);
                 ctx->IASetVertexBuffers(1, 1, &instVb, &instStride, &instOffset);
 
                 var params2 = item.Mat.SurfaceParams;
-                if (!objectCbCacheValid || item.Mat.Params0 != objectCbParams0 || item.Mat.Params1 != objectCbParams1 || params2 != objectCbParams2)
+                if (!objectCbCacheValid || item.Mat.Params0 != objectCbParams0 || item.Mat.Params1 != objectCbParams1 || params2 != objectCbParams2
+                    || item.Mat.Occlusion != objectCbParams3 || item.Mat.OccludedFade != objectCbOccludedFade)
                 {
                     var objData = new ObjectCBData
                     {
@@ -757,6 +1204,8 @@ internal sealed unsafe class ScenePass : IDisposable
                         Params0 = item.Mat.Params0,
                         Params1 = item.Mat.Params1,
                         Params2 = params2,
+                        OutlineColor = item.Mat.OccludedFade,
+                        Params3 = item.Mat.Occlusion,
                     };
                     objectCb.UpdateConstant(ctx, in objData);
                     stats.ObjectCbUpdates++;
@@ -764,6 +1213,8 @@ internal sealed unsafe class ScenePass : IDisposable
                     objectCbParams0 = item.Mat.Params0;
                     objectCbParams1 = item.Mat.Params1;
                     objectCbParams2 = params2;
+                    objectCbParams3 = item.Mat.Occlusion;
+                    objectCbOccludedFade = item.Mat.OccludedFade;
                 }
 
                 ctx->DrawIndexedInstanced(indexCount, (uint)run, (uint)startIndex, baseVertex, 0);
@@ -789,7 +1240,8 @@ internal sealed unsafe class ScenePass : IDisposable
                     Params2 = item.Mat.Domain == MaterialDomain.GroundDecal
                         ? new Vector4(item.Mat.ProjectionMode, BoxTopY(in item.World), item.Mat.OutlineScaleRef, 0f)
                         : item.Mat.SurfaceParams,
-                    OutlineColor = item.Mat.DecalOutlineColor,
+                    OutlineColor = item.Mat.Domain == MaterialDomain.GroundDecal ? item.Mat.DecalOutlineColor : item.Mat.OccludedFade,
+                    Params3 = item.Mat.Occlusion,
                 };
                 objectCb.UpdateConstant(ctx, in objData);
                 stats.ObjectCbUpdates++;
@@ -803,18 +1255,82 @@ internal sealed unsafe class ScenePass : IDisposable
                 stats.Batches++;
                 stats.Triangles += (int)(indexCount / 3);
             }
-
-            i0 += run;
         }
-
-        foreach (var tex in KeyedTextures)
-            tex.ReleaseSync();
 
         if (collectingForMainPass)
         {
             LastWantedOpaqueDepth = wantedOpaqueDepth;
             LastUsedOpaqueDepth = usedOpaqueDepth;
         }
+
+        if (gameLitSrv != null || litTranslucentBound || litDecalBound)
+        {
+            ID3D11ShaderResourceView* nullSrv = null;
+            ctx->PSSetShaderResources(8, 1, &nullSrv);
+        }
+    }
+
+    // After Execute, on the same target. The caller holds the StateGuard.
+    public void RenderGazeProbes(RenderDevice device, ID3D11DeviceContext* ctx, GazeProbe probe, in FrameContext frame, RenderTarget sceneRt,
+        ID3D11ShaderResourceView* gameDepthSrv, ID3D11ShaderResourceView* layerDepthSrv, ShaderLibrary shaders, StateCache cache)
+    {
+        if (frameCb == null || objectCb == null)
+            return;
+
+        probe.Execute(device, ctx, in frame, in lastFrameData, frameCb, objectCb, sceneRt, gameDepthSrv, layerDepthSrv, shaders, cache);
+        objectCbCacheValid = false;
+    }
+
+    // After Execute, on the same target. The caller holds the StateGuard.
+    public void RenderOcclusionProbes(RenderDevice device, ID3D11DeviceContext* ctx, OcclusionCuller culler, RenderTarget sceneRt, ID3D11ShaderResourceView* depthSrv, ShaderLibrary shaders, StateCache cache)
+    {
+        if (!culler.HasQueued || frameCb == null || objectCb == null || depthSrv == null)
+            return;
+
+        var pipeline = shaders.GetOcclusionProbe(device);
+        if (pipeline == null)
+            return;
+
+        probeCube ??= new Mesh(MeshBuilder.Box(), name: "Occlusion.UnitBox");
+        var vb = probeCube.Vb;
+        if (vb == null)
+            return;
+
+        var rtv = sceneRt.Rtv;
+        ctx->OMSetRenderTargets(1, &rtv, null);
+        var viewport = new D3D11_VIEWPORT { Width = sceneRt.Width, Height = sceneRt.Height, MaxDepth = 1f };
+        ctx->RSSetViewports(1, &viewport);
+        var scissor = new TerraFX.Interop.Windows.RECT { right = (int)sceneRt.Width, bottom = (int)sceneRt.Height };
+        ctx->RSSetScissorRects(1, &scissor);
+
+        // The probe outputs zero: premultiplied blending leaves the target as it was.
+        var blendFactor = stackalloc float[4];
+        ctx->OMSetBlendState(cache.GetBlend(device, BlendKey.Premultiplied), blendFactor, 0xFFFFFFFF);
+        ctx->OMSetDepthStencilState(cache.GetDepth(device, DepthKey.Disabled), 0);
+        ctx->RSSetState(cache.GetRaster(device, RasterKey.TwoSided));
+
+        ctx->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY.D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->IASetInputLayout(pipeline.Layout);
+        ctx->VSSetShader(pipeline.Vs, null, 0);
+        ctx->PSSetShader(pipeline.Ps, null, 0);
+        var cb = frameCb.Buffer;
+        ctx->VSSetConstantBuffers(0, 1, &cb);
+        ctx->PSSetConstantBuffers(0, 1, &cb);
+        var ocb = objectCb.Buffer;
+        ctx->VSSetConstantBuffers(1, 1, &ocb);
+        ctx->PSSetConstantBuffers(1, 1, &ocb);
+        var pointClamp = cache.GetSampler(device, SamplerKey.PointClamp);
+        ctx->PSSetSamplers(0, 1, &pointClamp);
+        ctx->PSSetShaderResources(0, 1, &depthSrv);
+
+        uint stride = (uint)sizeof(Vertex3D), offset = 0;
+        ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+        ctx->IASetIndexBuffer(probeCube.Ib, probeCube.IndexFormat, 0);
+
+        culler.Execute(device, ctx, objectCb, (uint)probeCube.IndexCount);
+
+        ID3D11ShaderResourceView* nullSrv = null;
+        ctx->PSSetShaderResources(0, 1, &nullSrv);
     }
 
     // The whole layer's nearest surface for the temporal resolve, decals left out. The caller holds the StateGuard.
@@ -824,6 +1340,7 @@ internal sealed unsafe class ScenePass : IDisposable
             return false;
 
         var pipeline = shaders.GetOutlineMaskMesh(device);
+        var instancedPipeline = shaders.GetOutlineMaskMesh(device, instanced: true);
         if (pipeline == null)
             return false;
 
@@ -840,8 +1357,6 @@ internal sealed unsafe class ScenePass : IDisposable
         ctx->RSSetState(cache.GetRaster(device, RasterKey.TwoSided));
 
         ctx->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY.D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx->IASetInputLayout(pipeline.Layout);
-        ctx->VSSetShader(pipeline.Vs, null, 0);
         ctx->PSSetShader(null, null, 0);
         var cb = frameCb.Buffer;
         ctx->VSSetConstantBuffers(0, 1, &cb);
@@ -849,12 +1364,26 @@ internal sealed unsafe class ScenePass : IDisposable
         ctx->VSSetConstantBuffers(1, 1, &ocb);
 
         Mesh? curMesh = null;
+        ShaderPipeline? curPipeline = null;
         var dynBound = false;
-        for (var i = 0; i < itemCount; i++)
+        var identityWritten = false;
+        for (int slot = 0, slots = DrawSlots(); slot < slots; slot++)
         {
-            ref var item = ref items[i];
+            var i0 = SlotItem(slot, out var run, out var instanced, out var instanceStart);
+            ref var item = ref items[order[i0]];
             if (item.Mat.Domain == MaterialDomain.GroundDecal)
                 continue;
+
+            instanced &= instancedPipeline != null && item.Mesh != null;
+            var wanted = instanced ? instancedPipeline! : pipeline;
+            if (!ReferenceEquals(wanted, curPipeline))
+            {
+                ctx->IASetInputLayout(wanted.Layout);
+                ctx->VSSetShader(wanted.Vs, null, 0);
+                curPipeline = wanted;
+                curMesh = null;
+                dynBound = false;
+            }
 
             uint indexCount;
             int startIndex;
@@ -896,9 +1425,31 @@ internal sealed unsafe class ScenePass : IDisposable
                 startIndex = item.DynStartIndex;
             }
 
-            var objData = new ObjectCBData { World = Matrix4x4.Transpose(item.World), InvWorld = Matrix4x4.Identity };
-            objectCb.UpdateConstant(ctx, in objData);
-            ctx->DrawIndexed(indexCount, (uint)startIndex, 0);
+            if (instanced)
+            {
+                var instVb = instanceRing.Buffer;
+                uint instStride = (uint)sizeof(InstanceData);
+                var instOffset = instanceBase + (uint)(instanceStart * sizeof(InstanceData));
+                ctx->IASetVertexBuffers(1, 1, &instVb, &instStride, &instOffset);
+                if (!identityWritten)
+                {
+                    var identity = new ObjectCBData { World = Matrix4x4.Identity, InvWorld = Matrix4x4.Identity };
+                    objectCb.UpdateConstant(ctx, in identity);
+                    identityWritten = true;
+                }
+
+                ctx->DrawIndexedInstanced(indexCount, (uint)run, (uint)startIndex, 0, 0);
+                continue;
+            }
+
+            // A run the upload could not carry draws its members one by one.
+            for (var k = 0; k < run; k++)
+            {
+                var objData = new ObjectCBData { World = Matrix4x4.Transpose(items[order[i0 + k]].World), InvWorld = Matrix4x4.Identity };
+                objectCb.UpdateConstant(ctx, in objData);
+                identityWritten = false;
+                ctx->DrawIndexed(indexCount, (uint)startIndex, 0);
+            }
         }
 
         objectCbCacheValid = false;
@@ -960,9 +1511,11 @@ internal sealed unsafe class ScenePass : IDisposable
         ShaderPipeline? curPipeline = null;
         Mesh? curMesh = null;
 
-        for (var i = 0; i < itemCount; i++)
+        var identityWritten = false;
+        for (int slot = 0, slots = DrawSlots(); slot < slots; slot++)
         {
-            ref var item = ref items[i];
+            var i0 = SlotItem(slot, out var run, out var instanced, out var instanceStart);
+            ref var item = ref items[order[i0]];
             if (item.Mat.Bucket != 0 || !item.WritesPrivateDepth || item.Mesh == null)
                 continue;
 
@@ -970,7 +1523,7 @@ internal sealed unsafe class ScenePass : IDisposable
             if (vb == null)
                 continue;
 
-            var pipeline = shaders.GetStandard(device, MaterialDomain.Unlit, textured: false, instanced: false, opaqueDomain: true);
+            var pipeline = shaders.GetStandard(device, MaterialDomain.Unlit, textured: false, instanced, opaqueDomain: true);
             if (pipeline == null)
                 return;
 
@@ -1003,6 +1556,25 @@ internal sealed unsafe class ScenePass : IDisposable
                 curMesh = item.Mesh;
             }
 
+            if (instanced)
+            {
+                var instVb = instanceRing.Buffer;
+                uint instStride = (uint)sizeof(InstanceData);
+                var instOffset = instanceBase + (uint)(instanceStart * sizeof(InstanceData));
+                ctx->IASetVertexBuffers(1, 1, &instVb, &instStride, &instOffset);
+                if (!identityWritten)
+                {
+                    // Depth only: the vertex shader reads the world from the instance and nothing else matters.
+                    var identity = new ObjectCBData { World = Matrix4x4.Identity, InvWorld = Matrix4x4.Identity, BaseColor = Vector4.One };
+                    objectCb.UpdateConstant(ctx, in identity);
+                    identityWritten = true;
+                }
+
+                ctx->DrawIndexedInstanced((uint)item.Mesh.IndexCount, (uint)run, 0, 0, 0);
+                stats.DrawCalls++;
+                continue;
+            }
+
             var objData = new ObjectCBData
             {
                 World = Matrix4x4.Transpose(item.World),
@@ -1013,10 +1585,13 @@ internal sealed unsafe class ScenePass : IDisposable
                 Params2 = item.Mat.SurfaceParams,
             };
             objectCb.UpdateConstant(ctx, in objData);
+            identityWritten = false;
 
             ctx->DrawIndexed((uint)item.Mesh.IndexCount, 0, 0);
             stats.DrawCalls++;
         }
+
+        objectCbCacheValid = false;
     }
 
     // On false the caller must leave the height-map SRV unbound. The target is only cleared on the drawing path.
@@ -1163,7 +1738,7 @@ internal sealed unsafe class ScenePass : IDisposable
         ID3D11RasterizerState* curRaster = null;
         ID3D11DepthStencilState* curDepthState = null;
         Mesh? curMesh = null;
-        nint curDepthSrv = -1;
+        nint curWaterSrv = -1, curDepthSrv = -1;
         var wantedOpaqueDepth = false;
         var usedOpaqueDepth = false;
 
@@ -1189,13 +1764,17 @@ internal sealed unsafe class ScenePass : IDisposable
                 curDepthState = depthState;
             }
 
+            nint wantWaterSrv = 0;
             var wantDepthSrv = item.Mat.Depth == DepthMode.Ignore
                 ? null
-                : (ID3D11ShaderResourceView*)OcclusionSrv(in item.Mat, translucentOcclusion, (nint)sceneDepthSrv, (nint)opaqueDepthSrv, ref wantedOpaqueDepth, ref usedOpaqueDepth);
-            if ((nint)wantDepthSrv != curDepthSrv)
+                : (ID3D11ShaderResourceView*)OcclusionSrv(in item.Mat, translucentOcclusion, (nint)sceneDepthSrv, (nint)opaqueDepthSrv, ref wantedOpaqueDepth, ref usedOpaqueDepth, out wantWaterSrv);
+            if ((nint)wantDepthSrv != curDepthSrv || wantWaterSrv != curWaterSrv)
             {
                 ctx->PSSetShaderResources(0, 1, &wantDepthSrv);
+                var waterSrv = (ID3D11ShaderResourceView*)wantWaterSrv;
+                ctx->PSSetShaderResources(6, 1, &waterSrv);
                 curDepthSrv = (nint)wantDepthSrv;
+                curWaterSrv = wantWaterSrv;
             }
 
             var rasterKey = item.Mat.Cull switch
@@ -1230,6 +1809,7 @@ internal sealed unsafe class ScenePass : IDisposable
                 BaseColor = item.OutlineColor,
                 Params0 = item.Mat.Params0,
                 Params1 = item.Mat.Params1,
+                Params2 = new Vector4(item.Injected ? 1f : 0f, 0f, 0f, 0f),
             };
             objectCb!.UpdateConstant(ctx, in objData);
 
@@ -1240,9 +1820,18 @@ internal sealed unsafe class ScenePass : IDisposable
         ctx->OMSetRenderTargets(2, rtvs, null);
         ID3D11ShaderResourceView* nullSrv = null;
         ctx->PSSetShaderResources(0, 1, &nullSrv);
+        ctx->PSSetShaderResources(6, 1, &nullSrv);
+        ctx->PSSetShaderResources(7, 1, &nullSrv);
     }
 
     private void UploadActorVolumes(ID3D11DeviceContext* ctx, IReadOnlyList<ExcludeVolume>? vols)
+    {
+        var actorData = ActorVolumes(vols, currentCharacterStencil);
+        actorCb!.UpdateConstant(ctx, in actorData);
+    }
+
+    // The volumes a decal leaves characters out of, as its shader reads them.
+    internal static ActorCBData ActorVolumes(IReadOnlyList<ExcludeVolume>? vols, uint characterStencil)
     {
         var actorData = new ActorCBData();
         var n = vols == null ? 0 : Math.Min(vols.Count, MaxActorVolumes);
@@ -1256,8 +1845,8 @@ internal sealed unsafe class ScenePass : IDisposable
         }
 
         actorData.ActorCount = (uint)n;
-        actorData.CharacterStencil = currentCharacterStencil;
-        actorCb!.UpdateConstant(ctx, in actorData);
+        actorData.CharacterStencil = characterStencil;
+        return actorData;
     }
 
     private void EnsureBuffers(RenderDevice device)
@@ -1265,6 +1854,40 @@ internal sealed unsafe class ScenePass : IDisposable
         frameCb ??= GpuBuffer.CreateConstant(device, (uint)sizeof(FrameCBData));
         objectCb ??= GpuBuffer.CreateConstant(device, (uint)sizeof(ObjectCBData));
         actorCb ??= GpuBuffer.CreateConstant(device, (uint)sizeof(ActorCBData));
+        occluderCb ??= GpuBuffer.CreateConstant(device, (uint)sizeof(OccluderCBData));
+    }
+
+    private void UploadOccluders(ID3D11DeviceContext* ctx, OcclusionFilter? filter, OccluderVolume[]? volumes)
+    {
+        var data = new OccluderCBData
+        {
+            Mode = OccluderCBData.WorldHides | OccluderCBData.CharactersHide,
+            CharacterStencil = currentCharacterStencil,
+        };
+
+        if (filter != null)
+        {
+            data.Mode = (filter.World ? OccluderCBData.WorldHides : 0u)
+                        | (filter.Characters ? OccluderCBData.CharactersHide : 0u)
+                        | (filter.Listed == OccluderListing.Hide ? OccluderCBData.ListedHide : 0u);
+
+            var count = volumes == null ? 0 : Math.Min(volumes.Length, OcclusionFilter.MaxVolumes);
+            data.Count = (uint)count;
+            for (var i = 0; i < count; i++)
+            {
+                ref readonly var v = ref volumes![i];
+                data.A[i * 4] = v.Center.X;
+                data.A[(i * 4) + 1] = v.Center.Y;
+                data.A[(i * 4) + 2] = v.Center.Z;
+                data.A[(i * 4) + 3] = v.Cylinder ? 1f : 0f;
+                data.B[i * 4] = v.HalfExtents.X;
+                data.B[(i * 4) + 1] = v.HalfExtents.Y;
+                data.B[(i * 4) + 2] = v.HalfExtents.Z;
+                data.B[(i * 4) + 3] = v.CharacterOnly ? 1f : 0f;
+            }
+        }
+
+        occluderCb!.UpdateConstant(ctx, in data);
     }
 
     public void Dispose()
@@ -1275,9 +1898,13 @@ internal sealed unsafe class ScenePass : IDisposable
         objectCb = null;
         actorCb?.Dispose();
         actorCb = null;
+        occluderCb?.Dispose();
+        occluderCb = null;
         instanceRing.Dispose();
         dynVertexRing.Dispose();
         dynIndexRing.Dispose();
+        probeCube?.Dispose();
+        probeCube = null;
         itemCount = 0;
     }
 }

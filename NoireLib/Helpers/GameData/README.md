@@ -92,7 +92,7 @@ if (HousingHelper.TryResolvePlot(ResidentialDistrict.Mist, ward: 12, plot: 23, o
 | `WorldObjectHelper` | Event objects, NPCs, aetherytes and shared groups from any mix of id, name, script, handler or SGB path, with their sheet details, handlers and every placement. |
 | `WarpHelper` | The interactables that teleport the character, what they cost, and what unlocks them. |
 | `ChocoboTaxiHelper` | The porter network: stands, rides, fares, durations, and which NPC runs each stand. |
-| `HousingHelper` | Residential districts, interiors and their kinds, plot and apartment positions, interior doors, interior naming, and the character's own address. |
+| `HousingHelper` | Residential districts, interiors and their kinds, plot and apartment positions, interior doors, interior naming, the furnishing catalogs, and the character's own address. |
 | `ShopHelper` | What every shop sells and charges, indexed both ways, plus the menus that hide shops from a handler scan. |
 | `VendorHelper` | Which NPC sells an item, the menu entries leading to the shop, and the shop window it opens in. |
 | `DutyHelper` | What the duty finder says about a duty, and what the character has unlocked or cleared. |
@@ -112,6 +112,7 @@ if (HousingHelper.TryResolvePlot(ResidentialDistrict.Mist, ward: 12, plot: 23, o
 | `DyeHelper` | The dye nearest a color given as a `Vector3`, a `Vector4`, a HEX string or a packed value, the item that applies a dye, and whether that item applies it alone. |
 | `GameVersionHelper` | The installed client's build, for stamping cached game data. |
 | `GameClientHelper` | Which game client is installer, told apart by the language variants its data files ship. |
+| `TransitionTimeHelper` | How long the take-off, landing, dive and surfacing timelines play, from their `.tmb` files, and the mount summon's cast. |
 
 ---
 
@@ -185,7 +186,7 @@ LevelFileHelper.TryGetNearest(doors, somewhere, out var door);
 
 Every object carries the `Layer` it was read out of. `InLayer` matches a fragment, case-insensitive: five districts spell the same layer five ways.
 
-`LevelFileHelper.Files` names the five files by role (`PlanMap`, `PlanEvent`, `Planner`, `PlanLive`, `Background`). `Files.Interactable` is the four `ReadPlacements` merges. `PlanLive` lays out the places the game switches on and off, such as a Grand Company barracks or a story tower's floors, and holds arrival volumes found in no other file. `ResolveLevelDirectory` and `ResolveRegionRoot` are the pure path rules.
+`LevelFileHelper.Files` names the five files by role (`PlanMap`, `PlanEvent`, `Planner`, `PlanLive`, `Background`). `Files.Interactable` is the four `ReadPlacements` merges. `ReadPlacedAssets(territoryId)` lists every model (`.mdl`) and shared group (`.sgb`) the five files place, each path once. `PlanLive` lays out the places the game switches on and off, such as a Grand Company barracks or a story tower's floors, and holds arrival volumes found in no other file. `ResolveLevelDirectory` and `ResolveRegionRoot` are the pure path rules.
 
 An `ExitRange` carries `ExitKind`. A `LevelExitKind.ZoneLine` names the territory it leads to. A `LevelExitKind.IntraZoneTeleport` names none: its `DestInstanceId` resolves in the territory it stands in.
 
@@ -471,9 +472,14 @@ var aetherytes = AetheryteHelper.ApplyLevelPositions(AetheryteHelper.ReadAll());
 AetheryteHelper.Name(aetheryteId);          // the crystal's name in the client's language
 AetheryteHelper.ReadUnlocked();             // what the logged-in character has attuned to
 AetheryteHelper.ReadTeleportFares();        // the gil fare per destination, from the teleport list
+AetheryteHelper.ReadArrivalPopRanges(aetheryteId); // the PopRanges a teleport or a hop there lands on
 ```
 
 An `ArrivalOnly` entry, such as an airship landing, has no crystal.
+
+A teleport lands on a PopRange, never on the crystal. The Aetheryte row's `Level` column names them, typed as `Level` rows
+it is not: each id is the instance id of a PopRange placed in the row's territory, four around a city crystal, 5.6 to 21.6
+yalms from it, each holding the spawn offsets a body lands at. Every id of every row resolves to a placed PopRange.
 
 ### Estate halls
 
@@ -617,6 +623,16 @@ HousingHelper.TryResolve(HousingHelper.ReadOwnedAddress(EstateKind.PrivateEstate
 
 var everything = HousingHelper.ReadPlotLocations(ResidentialDistrict.Empyreum);   // sixty plots, both buildings
 ```
+
+### Furnishings
+
+```csharp
+var indoor = HousingHelper.ReadFurnishings(outdoor: false);   // HousingFurniture rows, sorted by item name
+var yard = HousingHelper.ReadFurnishings(outdoor: true);      // HousingYardObject rows
+GameSceneLoader.LoadAsync(indoor[0].ScenePath);               // the .sgb the item spawns
+```
+
+Each `HousingFurnishing` carries the item, its name in the client's language, the sheet's model key and the scene path built with the game's own format. Rows whose scene is missing from the archives are left out.
 
 Every ward of a district is laid out identically. **The ward completes the address and changes no position.**
 

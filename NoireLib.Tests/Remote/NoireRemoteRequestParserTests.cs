@@ -1,4 +1,4 @@
-using FluentAssertions;
+﻿using FluentAssertions;
 using NoireLib.Remote;
 using NoireLib.Remote.Internal;
 using System;
@@ -65,12 +65,22 @@ public sealed class NoireRemoteRequestParserTests
         Encoding.UTF8.GetString(headers.Request!.Body).Should().Be(body);
     }
 
+    // A kept-alive connection the caller closes between two requests: there is nobody to answer.
     [Fact]
-    public async Task AnEmptyStream_IsABadRequest()
+    public async Task AnEmptyStream_IsAClosedConnection_WithNothingToAnswer()
     {
         var result = await ReadAsync(string.Empty);
 
-        result.Failure.Should().NotBeNull();
+        result.Closed.Should().BeTrue();
+        result.Failure.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task AStreamEndingInTheHeaders_IsABadRequest()
+    {
+        var result = await ReadAsync("GET /noire/v1/_ping HTTP/1.1\r\nHost: h\r\n");
+
+        result.Closed.Should().BeFalse();
         result.Failure!.Status.Should().Be(400);
         result.Failure.Code.Should().Be(NoireRemoteErrorCodes.BadRequest);
     }

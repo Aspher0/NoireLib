@@ -40,6 +40,20 @@ internal sealed class RendererPage
         {
             Ui.Toggle("Batched object constants", static () => NoireDraw3D.Performance.BatchedObjectConstants, static v => NoireDraw3D.Performance.BatchedObjectConstants = v,
                 "A/B experiment. Single draws ride the instanced route, and the object constant buffer re-uploads only when material params change. Compare fps and the Diagnostics page's objectCb counter in a heavy scene.");
+            Ui.Toggle("Pick broad phase", static () => NoireDraw3D.Performance.PickBroadPhase, static v => NoireDraw3D.Performance.PickBroadPhase = v,
+                "Hover picking walks a per-scene tree. Off tests every node. Compare Last pick on the Diagnostics page.");
+            Ui.Toggle("Occlusion culling", static () => NoireDraw3D.Performance.OcclusionCulling, static v => NoireDraw3D.Performance.OcclusionCulling = v,
+                "Stops drawing objects culled as one (imported models) while the game world fully hides them. Watch Occluded groups on the Diagnostics page.");
+            Ui.Slider("Occlusion margin (deg)", static () => NoireDraw3D.Performance.OcclusionMarginDegrees, static v => NoireDraw3D.Performance.OcclusionMarginDegrees = v, 0f, 30f,
+                "How far past the object the tested box reaches, as an angle from the camera. Raise it if an object shows late on a fast camera turn.");
+            Ui.Slider("Occlusion margin (m)", static () => NoireDraw3D.Performance.OcclusionMarginMeters, static v => NoireDraw3D.Performance.OcclusionMarginMeters = v, 0f, 5f,
+                "A fixed reach added on every side of the tested box.");
+            Ui.Slider("Min screen size (px)", static () => NoireDraw3D.Performance.MinScreenPixels, static v => NoireDraw3D.Performance.MinScreenPixels = v, 0f, 32f,
+                "Meshes smaller than this on screen stop drawing. 0 is off.");
+            Ui.Slider("Max draw distance (m)", static () => NoireDraw3D.Performance.MaxDrawDistance, static v => NoireDraw3D.Performance.MaxDrawDistance = v, 0f, 500f,
+                "Meshes further than this stop drawing. 0 is unlimited.");
+            Ui.Toggle("Level of detail", static () => NoireDraw3D.Performance.Lod, static v => NoireDraw3D.Performance.Lod = v,
+                "Draws the coarser levels of models imported with Generate LODs.");
         }
 
         Ui.Section("Debug draw");

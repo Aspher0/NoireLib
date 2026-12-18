@@ -26,6 +26,7 @@ public sealed class ImDraw3D
         public Vector4 Color;
         public ImShapeStyle Style;
         public int PathStart, PathCount;
+        public int ColorStart; // into the color pool, -1 without per-point colors
         public bool Closed;
         public Mesh? Mesh;
         public Material? Material;
@@ -37,6 +38,7 @@ public sealed class ImDraw3D
     private readonly object sync = new();
     private readonly List<Command> commands = new(128);
     private readonly List<Vector3> pathPool = new(256);
+    private readonly List<Vector4> colorPool = new(256);
 
     private Mesh? unitBox;
     private Mesh? unitSphere;
@@ -127,7 +129,34 @@ public sealed class ImDraw3D
             var start = pathPool.Count;
             for (var i = 0; i < points.Count; i++)
                 pathPool.Add(points[i]);
-            commands.Add(new Command { Kind = Kind.Path, F0 = width, Color = color, Closed = closed, Style = style ?? default, PathStart = start, PathCount = points.Count });
+            commands.Add(new Command { Kind = Kind.Path, F0 = width, Color = color, Closed = closed, Style = style ?? default, PathStart = start, PathCount = points.Count, ColorStart = -1 });
+        }
+    }
+
+    /// <summary>Draws a camera-facing ribbon along a polyline, colored by a gradient evaluated at each point.</summary>
+    /// <typeparam name="T">The gradient type.</typeparam>
+    /// <param name="points">Polyline points. Fewer than two draws nothing.</param>
+    /// <param name="width">Width in world units.</param>
+    /// <param name="gradient">The gradient, evaluated in world space.</param>
+    /// <param name="closed">Whether the last point connects back to the first.</param>
+    /// <param name="style">Optional depth and blending style.</param>
+    public void DrawPath<T>(IReadOnlyList<Vector3> points, float width, in T gradient, bool closed = false, ImShapeStyle? style = null) where T : struct, IGradient
+    {
+        ArgumentNullException.ThrowIfNull(points);
+        if (points.Count < 2)
+            return;
+
+        lock (sync)
+        {
+            var start = pathPool.Count;
+            var colorStart = colorPool.Count;
+            for (var i = 0; i < points.Count; i++)
+            {
+                pathPool.Add(points[i]);
+                colorPool.Add(gradient.ColorAt(points[i]));
+            }
+
+            commands.Add(new Command { Kind = Kind.Path, F0 = width, Color = new Vector4(1f, 1f, 1f, 1f), Closed = closed, Style = style ?? default, PathStart = start, PathCount = points.Count, ColorStart = colorStart });
         }
     }
 
@@ -169,6 +198,7 @@ public sealed class ImDraw3D
     {
         Command[] snapshot;
         Vector3[] paths;
+        Vector4[] colors;
         int count, pathCount;
         lock (sync)
         {
@@ -183,6 +213,9 @@ public sealed class ImDraw3D
             paths = System.Buffers.ArrayPool<Vector3>.Shared.Rent(Math.Max(1, pathCount));
             pathPool.CopyTo(paths);
             pathPool.Clear();
+            colors = System.Buffers.ArrayPool<Vector4>.Shared.Rent(Math.Max(1, colorPool.Count));
+            colorPool.CopyTo(colors);
+            colorPool.Clear();
         }
 
         try
@@ -225,7 +258,7 @@ public sealed class ImDraw3D
                     case Kind.Line:
                     case Kind.Path:
                     case Kind.Arrow:
-                        AddDynamicShape(pass, ref cmd, paths, in frame, stats, depthAvailable);
+                        AddDynamicShape(pass, ref cmd, paths, colors, in frame, stats, depthAvailable);
                         break;
                 }
             }
@@ -234,6 +267,7 @@ public sealed class ImDraw3D
         {
             System.Buffers.ArrayPool<Command>.Shared.Return(snapshot, clearArray: true);
             System.Buffers.ArrayPool<Vector3>.Shared.Return(paths);
+            System.Buffers.ArrayPool<Vector4>.Shared.Return(colors);
         }
     }
 
@@ -299,6 +333,7 @@ public sealed class ImDraw3D
             Depth = DepthMode.TestOnly,
             WhenDepthUnavailable = DepthUnavailableBehavior.Hide,
             Translucent = cmd.Style.TranslucentOcclusion,
+            Lighting = cmd.Style.LightingSource,
             Cull = CullMode.Front,
             Params0 = shapeParams,
             Params1 = new Vector4(0f, (float)shape, cmd.Style.OutlineWidth, 1f),
@@ -318,7 +353,7 @@ public sealed class ImDraw3D
         for (var i = 0; i < loops; i++)
         {
             DecalOutline.BuildLoop(shape, shapeParams, in world, i, path);
-            var needed = (path.Count + 1) * 2;
+            var needed = CameraRibbon.VertexBound(path.Count, closed: true, LineJoin.Miter, LineCap.Butt, 0);
             if (pass.DynamicVertexBudget < needed)
             {
                 stats.ImCommandsDropped++;
@@ -338,7 +373,7 @@ public sealed class ImDraw3D
             foreach (var p in path)
                 boundsRadius = MathF.Max(boundsRadius, Vector3.Distance(p, center) + OutlineWidth);
 
-            WriteCameraRibbon(verts, indices, CollectionsMarshal.AsSpan(path), OutlineWidth, frame.EyePos, closed: true);
+            CameraRibbon.Write(verts, indices, CollectionsMarshal.AsSpan(path), OutlineWidth, frame.EyePos, closed: true);
             var identity = Matrix4x4.Identity;
             var mat = FlatData(style, cullNone: true);
             pass.AddDynamicItem(startIndex, indices.Count - startIndex, in mat, color, in identity, layer, center, boundsRadius, stats, depthAvailable);
@@ -369,7 +404,7 @@ public sealed class ImDraw3D
                 path.Add(corners[run - 2 + 4]);
             }
 
-            var needed = (path.Count + 1) * 2;
+            var needed = CameraRibbon.VertexBound(path.Count, closed, LineJoin.Miter, LineCap.Butt, 0);
             if (pass.DynamicVertexBudget < needed)
             {
                 stats.ImCommandsDropped++;
@@ -389,7 +424,7 @@ public sealed class ImDraw3D
             foreach (var p in path)
                 boundsRadius = MathF.Max(boundsRadius, Vector3.Distance(p, center) + OutlineWidth);
 
-            WriteCameraRibbon(verts, indices, CollectionsMarshal.AsSpan(path), OutlineWidth, frame.EyePos, closed);
+            CameraRibbon.Write(verts, indices, CollectionsMarshal.AsSpan(path), OutlineWidth, frame.EyePos, closed);
             var identity = Matrix4x4.Identity;
             var mat = FlatData(style, cullNone: true);
             pass.AddDynamicItem(startIndex, indices.Count - startIndex, in mat, color, in identity, layer, center, boundsRadius, stats, depthAvailable);
@@ -474,7 +509,7 @@ public sealed class ImDraw3D
         pass.AddDynamicItem(startIndex, indices.Count - startIndex, in mat, cmd.Color, in world, cmd.Style.Layer, cmd.A, radius, stats, depthAvailable);
     }
 
-    private void AddDynamicShape(ScenePass pass, ref Command cmd, Vector3[] paths, in FrameContext frame, RenderStats stats, bool depthAvailable)
+    private void AddDynamicShape(ScenePass pass, ref Command cmd, Vector3[] paths, Vector4[] colors, in FrameContext frame, RenderStats stats, bool depthAvailable)
     {
         var verts = pass.DynVertices;
         var indices = pass.DynIndices;
@@ -506,7 +541,7 @@ public sealed class ImDraw3D
             ? stackalloc Vector3[2] { cmd.A, cmd.B }
             : paths.AsSpan(cmd.PathStart, cmd.PathCount);
 
-        var neededVerts = (points.Length + (cmd.Closed ? 1 : 0)) * 2;
+        var neededVerts = CameraRibbon.VertexBound(points.Length, cmd.Closed, cmd.Style.Join, cmd.Style.Cap, cmd.Style.RoundSegments);
         if (pass.DynamicVertexBudget < neededVerts)
         {
             stats.ImCommandsDropped++;
@@ -522,52 +557,13 @@ public sealed class ImDraw3D
         foreach (var p in points)
             boundsRadius = MathF.Max(boundsRadius, Vector3.Distance(p, center) + cmd.F0);
 
-        WriteCameraRibbon(verts, indices, points, cmd.F0, frame.EyePos, cmd.Closed);
+        ReadOnlySpan<Vector4> pointColors = cmd.Kind == Kind.Path && cmd.ColorStart >= 0
+            ? colors.AsSpan(cmd.ColorStart, cmd.PathCount)
+            : default;
+        CameraRibbon.Write(verts, indices, points, cmd.F0, frame.EyePos, cmd.Closed, cmd.Style.Join, cmd.Style.Cap, cmd.Style.MiterLimit, cmd.Style.RoundSegments, pointColors);
         var identity = Matrix4x4.Identity;
-        var mat = FlatData(cmd.Style, cullNone: true);
-        pass.AddDynamicItem(startIndex, indices.Count - startIndex, in mat, cmd.Color, in identity, cmd.Style.Layer, center, boundsRadius, stats, depthAvailable);
-    }
-
-    private static void WriteCameraRibbon(List<Vertex3D> verts, List<ushort> indices, ReadOnlySpan<Vector3> points, float width, Vector3 eye, bool closed)
-    {
-        var hw = width * 0.5f;
-        var baseVertex = verts.Count;
-        var count = points.Length;
-        var stations = closed ? count + 1 : count;
-
-        for (var i = 0; i < stations; i++)
-        {
-            var p = points[i % count];
-            var prev = points[(i - 1 + count) % count];
-            var next = points[(i + 1) % count];
-            var dir = i == 0 && !closed ? next - p : i == count - 1 && !closed ? p - prev : next - prev;
-            if (dir.LengthSquared() < 1e-10f)
-                dir = Vector3.UnitZ;
-            dir = Vector3.Normalize(dir);
-
-            var toEye = eye - p;
-            var side = Vector3.Cross(dir, toEye);
-            side = side.LengthSquared() < 1e-10f ? Vector3.UnitY : Vector3.Normalize(side);
-            var normal = Vector3.Normalize(Vector3.Cross(side, dir));
-
-            var u = count > 1 ? (float)i / (stations - 1) : 0f;
-            verts.Add(new Vertex3D(p - side * hw, normal, new Vector2(u, 0f), new Vector4(1f, 1f, 1f, 1f)));
-            verts.Add(new Vertex3D(p + side * hw, normal, new Vector2(u, 1f), new Vector4(1f, 1f, 1f, 1f)));
-        }
-
-        for (var i = 0; i < stations - 1; i++)
-        {
-            var l0 = baseVertex + i * 2;
-            var r0 = l0 + 1;
-            var l1 = l0 + 2;
-            var r1 = l0 + 3;
-            indices.Add((ushort)l0);
-            indices.Add((ushort)r0);
-            indices.Add((ushort)r1);
-            indices.Add((ushort)l0);
-            indices.Add((ushort)r1);
-            indices.Add((ushort)l1);
-        }
+        var mat = StrokeData(cmd.Style);
+        pass.AddDynamicItem(startIndex, indices.Count - startIndex, in mat, cmd.Color, in identity, cmd.Style.Layer, center, boundsRadius, stats, depthAvailable, cmd.Style.Occlusion);
     }
 
     private static MaterialData FlatData(ImShapeStyle style, bool cullNone) => new()
@@ -577,13 +573,36 @@ public sealed class ImDraw3D
         Depth = style.IgnoreDepth ? DepthMode.Ignore : style.OnTopOfObjects ? DepthMode.WorldOnly : DepthMode.TestOnly,
         WhenDepthUnavailable = DepthUnavailableBehavior.Ignore,
         Translucent = style.TranslucentOcclusion,
+        Lighting = style.Additive ? null : style.LightingSource,
         Cull = cullNone ? CullMode.None : CullMode.Back,
         UnorderedBatching = true, // identical shapes instance
         Params1 = new Vector4(style.DepthFade, 0f, 0f, 0f),
+        Occlusion = new Vector4(Math.Clamp(style.OccludedAlpha, 0f, 1f), MathF.Max(0f, style.OcclusionTolerance), style.FadeStart, style.FadeEnd),
+        OccludedFade = new Vector4(style.OccludedFadeStart, style.OccludedFadeEnd, style.OccludedDepthFadeStart, style.OccludedDepthFadeEnd),
     };
+
+    // The ribbon's uv.x is the distance along the path.
+    private static MaterialData StrokeData(ImShapeStyle style)
+    {
+        var mat = FlatData(style, cullNone: true);
+        if (style.DashLength > 0f)
+            mat.Params0 = new Vector4(style.DashLength, style.DashGap > 0f ? style.DashGap : style.DashLength, style.DashPhase, style.DashSpeed);
+        return mat;
+    }
 
     private static Matrix4x4 RotationFromYTo(Vector3 dir)
         => Matrix4x4.CreateFromQuaternion(TransformHelper.FromToRotation(Vector3.UnitY, dir));
+
+    // Drops what was queued for a frame that does not render.
+    internal void Discard()
+    {
+        lock (sync)
+        {
+            commands.Clear();
+            pathPool.Clear();
+            colorPool.Clear();
+        }
+    }
 
     internal void DisposeResources()
     {
@@ -595,6 +614,7 @@ public sealed class ImDraw3D
         {
             commands.Clear();
             pathPool.Clear();
+            colorPool.Clear();
         }
     }
 }

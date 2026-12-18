@@ -2,14 +2,12 @@ using Dalamud.Plugin;
 using Dalamud.Utility;
 using NoireLib.Configuration;
 using NoireLib.Core.Modules;
-using NoireLib.Database.Migrations;
 using NoireLib.Helpers.ObjectExtensions;
 using NoireLib.IPC;
 using NoireLib.Remote;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using NoireDatabase = NoireLib.Database.NoireDatabase;
 
 namespace NoireLib;
 
@@ -35,11 +33,7 @@ public class NoireLibMain
             // Installed here. A plugin that only opens a socket never starts NoireRemote.
             Websocket.NoireWebsocketHost.Install(new Remote.NoireRemotePluginHost());
 
-            DatabaseMigrationExecutor.RegisterMigrationsFromAssembly(plugin.GetType().Assembly);
-            var preloadDatabases = Database.NoireDbModelBase.GetDatabasesToPreload(plugin.GetType().Assembly);
-            foreach (var databaseName in preloadDatabases)
-                NoireDatabase.RegisterForInitialization(databaseName, true);
-            NoireDatabase.InitializeRegisteredDatabases();
+            Database.NoireDatabasePluginHost.Install(plugin.GetType().Assembly);
 
             NoireIPC.RegisterAttributedTypes(plugin.GetType().Assembly);
             NoireRemote.PublishAttributedTypes(plugin.GetType().Assembly);
@@ -368,7 +362,6 @@ public class NoireLibMain
         if (!allModulesDisposed)
             NoireLogger.LogWarning("Some modules failed to dispose properly during NoireLib disposal. Please report this to the devs.");
 
-        // One throwing callback must not strand the rest or the teardown.
         var orderedCallbacks = OnDisposeCallbacks.OrderBy(c => c.Priority).ToArray();
         foreach (var (key, callback, _) in orderedCallbacks)
         {
@@ -382,7 +375,6 @@ public class NoireLibMain
             }
         }
 
-        // The pool's timer is held outside this plugin's load context. The plugin never collects until it is dropped.
         try
         {
             NoireRemoteClient.Shutdown();
@@ -392,7 +384,6 @@ public class NoireLibMain
             NoireLogger.LogError(ex, "Failed to drop the HTTP connection pool during NoireLib disposal.");
         }
 
-        // Dropping a link needs the chat service that registered it.
         try
         {
             NoireLib.Helpers.ChatLinkHelper.Clear();
@@ -402,7 +393,6 @@ public class NoireLibMain
             NoireLogger.LogError(ex, "Failed to drop the registered chat links during NoireLib disposal.");
         }
 
-        // Last. Writes out a setting changed during teardown.
         try
         {
             NoireConfigManager.FlushPendingSaves();
@@ -410,6 +400,15 @@ public class NoireLibMain
         catch (Exception ex)
         {
             NoireLogger.LogError(ex, "Failed to flush pending configuration saves during NoireLib disposal.");
+        }
+
+        try
+        {
+            UI.NoireUiState.Save();
+        }
+        catch (Exception ex)
+        {
+            NoireLogger.LogError(ex, "Failed to flush the UI state during NoireLib disposal.");
         }
 
         NoireService.Dispose();

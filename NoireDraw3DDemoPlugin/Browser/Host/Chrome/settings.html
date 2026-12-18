@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<title>Settings</title>
+<style>
+  :root { --bg: #1b1c20; --card: #26272b; --fg: #e8eaed; --dim: #9aa0a6; --faint: #5f6368; --line: #3a3b40; --accent: #8ab4f8; --hover: rgba(255,255,255,.06); --shield: #fb7a2e; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--fg); font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 40px 24px 80px; }
+  h1 { font-size: 26px; font-weight: 600; margin-bottom: 6px; }
+  .lead { color: var(--dim); margin-bottom: 28px; }
+  h2 { font-size: 13px; letter-spacing: 1px; text-transform: uppercase; color: var(--dim); margin: 28px 0 10px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 14px; padding: 12px 18px; border-top: 1px solid var(--line); min-height: 52px; }
+  .row:first-child { border-top: none; }
+  .row .lbl { flex: 1; }
+  .row .sub { color: var(--dim); font-size: 12.5px; margin-top: 2px; }
+  select, input[type=text] { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font: 13px "Segoe UI", system-ui, sans-serif; outline: none; min-width: 180px; }
+  select:focus, input:focus { border-color: var(--accent); }
+  .sw { width: 40px; height: 22px; border-radius: 11px; background: var(--faint); position: relative; flex: none; cursor: default; transition: background .15s; }
+  .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 8px; background: #fff; transition: left .15s; }
+  .sw.on { background: var(--accent); }
+  .sw.on::after { left: 21px; }
+  .sw.locked { opacity: .45; pointer-events: none; }
+  button { background: transparent; color: var(--accent); border: 1px solid var(--line); border-radius: 8px; padding: 7px 14px; font: 13px "Segoe UI", system-ui, sans-serif; cursor: default; }
+  button:hover { background: var(--hover); }
+  button.danger { color: #f28b82; }
+  .ok { color: #81c995; font-size: 12.5px; }
+  .k { color: var(--dim); font-size: 12.5px; }
+  .lists .row { padding: 9px 18px; min-height: 44px; }
+  code { background: var(--bg); padding: 2px 6px; border-radius: 5px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Settings</h1>
+  <div class="lead">Shields, search, filter lists and browsing data. Changes apply at once and persist.</div>
+
+  <h2>Shields defaults</h2>
+  <div class="card" id="shields">
+    <div class="row"><div class="lbl">Trackers &amp; ads blocking<div class="sub">Standard blocks third-party ads and trackers and everything Brave's default lists cover; Aggressive also blocks first-party matches.</div></div>
+      <select data-shield="adblock"><option value="standard">Standard</option><option value="aggressive">Aggressive</option><option value="off">Disabled</option></select></div>
+    <div class="row"><div class="lbl">Block scripts<div class="sub">Off by default; turn it on per site from the shields panel.</div></div><div class="sw" data-shield="scripts"></div></div>
+    <div class="row"><div class="lbl">Cookies</div><select data-shield="cookies"><option value="third-party">Block cross-site</option><option value="none">Block all</option><option value="all">Allow all</option></select></div>
+    <div class="row"><div class="lbl">Upgrade connections to HTTPS<div class="sub">Plain http addresses are tried over https first; a site that cannot is loaded as typed.</div></div><div class="sw" data-shield="https"></div></div>
+  </div>
+
+  <h2>Search</h2>
+  <div class="card">
+    <div class="row"><div class="lbl">Search engine<div class="sub">Used for words typed in the address bar and the new tab page.</div></div><select id="search"></select></div>
+  </div>
+
+  <h2>Filter lists</h2>
+  <div class="card lists" id="lists"><div class="row"><div class="lbl k">Loading Brave's catalog…</div></div></div>
+
+  <h2>Browsing data</h2>
+  <div class="card">
+    <div class="row"><div class="lbl">History<div class="sub" id="historyCount"></div></div><button class="danger" data-clear="history">Clear</button></div>
+    <div class="row"><div class="lbl">Cookies and site data<div class="sub">Signs you out of every site.</div></div><button class="danger" data-clear="cookies">Clear</button></div>
+    <div class="row"><div class="lbl">Cache</div><button class="danger" data-clear="cache">Clear</button></div>
+  </div>
+
+  <h2>About</h2>
+  <div class="card" id="about"></div>
+</div>
+<script>
+  const $ = s => document.querySelector(s);
+  let state = null;
+  const api = (path, params) => fetch('noire://api/' + path + (params ? '?' + new URLSearchParams(params) : ''), { cache: 'no-store' }).then(r => r.json());
+
+  function render() {
+    const d = state.shieldsDefault;
+    document.querySelectorAll('[data-shield]').forEach(el => {
+      const k = el.dataset.shield;
+      if (el.tagName === 'SELECT') el.value = d[k];
+      else el.className = 'sw' + (d[k] ? ' on' : '');
+    });
+    const search = $('#search');
+    search.innerHTML = state.searchEngines.map(e => `<option value="${e.key}"${e.key === state.settings.search ? ' selected' : ''}>${e.title}</option>`).join('');
+    const lists = $('#lists');
+    lists.innerHTML = '';
+    for (const l of state.catalog) {
+      const row = document.createElement('div'); row.className = 'row';
+      const on = l.default || state.extraLists.includes(l.uuid) || (l.langs.includes(state.language) );
+      row.innerHTML = `<div class="lbl">${esc(l.title)}${l.default ? '<div class="sub">Brave default, always on</div>' : (l.langs.length ? `<div class="sub">Language list: ${l.langs.join(', ')}</div>` : '')}</div><div class="sw${on ? ' on' : ''}${l.default || l.langs.includes(state.language) ? ' locked' : ''}" data-list="${l.uuid}"></div>`;
+      lists.appendChild(row);
+    }
+    $('#historyCount').textContent = state.historyCount + ' pages remembered';
+    $('#about').innerHTML = `<div class="row"><div class="lbl">Chromium</div><span class="k">${esc(state.chromium)}</span></div>
+      <div class="row"><div class="lbl">Blocking engine<div class="sub">Brave's adblock-rust, with Brave's list catalog and uBlock Origin's scriptlets, refreshed every 12 hours.</div></div><span class="${state.engineReady ? 'ok' : 'k'}">${esc(state.engineStatus)}</span></div>
+      <div class="row"><div class="lbl">Lists in the engine</div><span class="k">${state.listsLoaded}</span></div>
+      <div class="row"><div class="lbl">User scripts folder<div class="sub">Drop <code>*.user.js</code> files here; see Extensions.</div></div><span class="k">${esc(state.userScriptsDir)}</span></div>`;
+    wire();
+  }
+  function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
+
+  function wire() {
+    document.querySelectorAll('[data-shield]').forEach(el => {
+      if (el.tagName === 'SELECT') el.onchange = () => set('shields', el.dataset.shield, el.value);
+      else el.onclick = () => set('shields', el.dataset.shield, !el.classList.contains('on'));
+    });
+    $('#search').onchange = () => api('set', { key: 'search', value: $('#search').value }).then(load);
+    document.querySelectorAll('[data-list]').forEach(el => el.onclick = () => {
+      const on = !el.classList.contains('on');
+      const uuids = new Set(state.extraLists);
+      if (on) uuids.add(el.dataset.list); else uuids.delete(el.dataset.list);
+      api('lists', { uuids: [...uuids].join(',') }).then(load);
+    });
+    document.querySelectorAll('[data-clear]').forEach(el => el.onclick = () => { el.textContent = 'Clearing…'; api('clear', { what: el.dataset.clear }).then(() => { el.textContent = 'Cleared'; load(); }); });
+  }
+  function set(section, key, value) { api('shields-default', { key, value }).then(load); }
+  function load() { api('state').then(s => { state = s; render(); }).catch(e => console.error(e)); }
+  load();
+</script>
+</body>
+</html>

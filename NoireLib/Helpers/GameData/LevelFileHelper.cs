@@ -109,6 +109,40 @@ public static class LevelFileHelper
         return second < 0 ? string.Empty : territoryBg[..second];
     }
 
+    // The level files that place models and shared groups, scenery first.
+    private static readonly string[] PlacedAssetFiles = [Files.Background, Files.PlanMap, Files.PlanEvent, Files.Planner, Files.PlanLive];
+
+    /// <summary>
+    /// Reads the models and shared groups a territory's level files place, each archive path once, in file order.
+    /// </summary>
+    /// <param name="territoryId">The TerritoryType row id.</param>
+    /// <returns>The <c>.mdl</c> and <c>.sgb</c> paths, or an empty list when the territory names no level files.</returns>
+    public static IReadOnlyList<string> ReadPlacedAssets(uint territoryId)
+    {
+        var directory = ResolveLevelDirectory(territoryId);
+        if (directory == null)
+            return [];
+
+        return SafeExecutor.ExecuteSafely(() =>
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var paths = new List<string>();
+            foreach (var file in PlacedAssetFiles)
+            {
+                foreach (var layer in LayerGroupHelper.Read(directory + file))
+                {
+                    foreach (var entry in layer.Entries)
+                    {
+                        if (entry.Type is LayerEntryType.BG or LayerEntryType.SharedGroup && entry.AssetPath.Length > 0 && seen.Add(entry.AssetPath))
+                            paths.Add(entry.AssetPath);
+                    }
+                }
+            }
+
+            return (IReadOnlyList<string>)paths;
+        }, []) ?? [];
+    }
+
     /// <summary>Reads a territory's placed objects from one of its level files.</summary>
     /// <param name="territoryBg">The TerritoryType.Bg string.</param>
     /// <param name="fileName">The level file name, one of <see cref="Files"/>.</param>

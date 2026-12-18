@@ -1,6 +1,8 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using NoireDraw3DDemoPlugin.Remote;
 using NoireDraw3DDemoPlugin.Services;
+using NoireLib.Draw3D.Enums;
 using System;
 
 namespace NoireDraw3DDemoPlugin.Windows.Pages;
@@ -11,8 +13,14 @@ namespace NoireDraw3DDemoPlugin.Windows.Pages;
 /// </summary>
 public sealed class ShowcasePage : IDisposable
 {
+    private static readonly string[] ImLightChoices = ["Default", "Own", "GameReplay"];
+
     private readonly ShowcaseSceneService showcase = new();
     private string modelPath = string.Empty;
+
+    internal Draw3DDemoSnapshot GetRemoteSnapshot() => showcase.GetRemoteSnapshot();
+
+    internal void SetRemote(Draw3DDemoRemote remote) => showcase.Remote = remote;
 
     public void Draw()
     {
@@ -71,6 +79,68 @@ public sealed class ShowcasePage : IDisposable
                     var n => $"{n} objects, primary {editor.Selection.Primary?.Name ?? "?"}",
                 }, "Click an object in the world; Shift-click to add more.");
             }
+        }
+
+        Ui.Section("Immediate shapes");
+        using (Ui.Form("showcase.immediate"))
+        {
+            Ui.Row("Lights", "Default: the donut and the sector follow the Lighting page, the line and the path stay unlit. The additive orb stays a glow.");
+            var index = showcase.ImLighting switch
+            {
+                LightingSource.Own => 1,
+                LightingSource.GameReplay => 2,
+                _ => 0,
+            };
+
+            if (Ui.Combo("##showcase.imlights", ImLightChoices, ref index))
+            {
+                showcase.ImLighting = index switch
+                {
+                    1 => LightingSource.Own,
+                    2 => LightingSource.GameReplay,
+                    _ => null,
+                };
+            }
+        }
+
+        Ui.Section("Path");
+        using (Ui.Form("showcase.path"))
+        {
+            Ui.Enum("Join", () => showcase.PathJoin, v => showcase.PathJoin = v,
+                "How the zigzag behind the immediate layer fills its corners.");
+            Ui.Enum("Cap", () => showcase.PathCap, v => showcase.PathCap = v,
+                "How both ends are finished.");
+            Ui.Slider("Width", () => showcase.PathWidth, v => showcase.PathWidth = v, 0.02f, 1.5f);
+            Ui.Slider("Miter limit", () => showcase.PathMiterLimit, v => showcase.PathMiterLimit = v, 1f, 12f,
+                "A miter corner longer than this many half widths is beveled.");
+            Ui.Int("Round segments", () => showcase.PathRoundSegments, v => showcase.PathRoundSegments = Math.Clamp(v, 1, 32),
+                "Segments per half turn of a round join or cap.");
+            Ui.Slider("Dash length (m)", () => showcase.PathDash, v => showcase.PathDash = v, 0f, 3f,
+                "0 is a solid stroke.");
+            Ui.Slider("Dash gap (m)", () => showcase.PathDashGap, v => showcase.PathDashGap = v, 0f, 3f,
+                "0 uses the dash length.");
+            Ui.Slider("Dash speed (m/s)", () => showcase.PathDashSpeed, v => showcase.PathDashSpeed = v, -5f, 5f,
+                "How fast the dashes travel along the path.");
+            Ui.Toggle("Gradient", () => showcase.PathGradient, v => showcase.PathGradient = v,
+                "Colors the path from one end to the other.");
+            Ui.Slider("Hidden opacity", () => showcase.PathOccludedAlpha, v => showcase.PathOccludedAlpha = v, 0f, 1f,
+                "How much of the path still shows behind walls.");
+        }
+
+        Ui.Section("Custom pipeline");
+        if (Ui.Button("Register again", new System.Numerics.Vector2(160f * Ui.Scale, 0f)))
+            showcase.RegisterPulse(broken: false);
+        if (ImGui.IsItemHovered())
+            Ui.Tooltip("Replaces the pulse box's pipeline while it draws.");
+        ImGui.SameLine();
+        if (Ui.Button("Register broken", new System.Numerics.Vector2(160f * Ui.Scale, 0f)))
+            showcase.RegisterPulse(broken: true);
+        if (ImGui.IsItemHovered())
+            Ui.Tooltip("Registers a source that does not compile. RegisterPipeline returns false.");
+        if (showcase.PipelineStatus.Length > 0)
+        {
+            ImGui.SameLine();
+            Ui.Status(showcase.PipelineStatus);
         }
 
         Ui.Section("Model");

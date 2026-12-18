@@ -27,6 +27,11 @@ You are reading the documentation for the `NoireDatabase` system.
   - [1. Create migrations](#1-create-migrations)
   - [2. Use common operations](#2-use-common-operations)
   - [3. Check current schema version](#3-check-current-schema-version)
+- [Using NoireDatabase outside Dalamud](#using-noiredatabase-outside-dalamud)
+  - [1. Reference the package](#1-reference-the-package)
+  - [2. Ship the native library](#2-ship-the-native-library)
+  - [3. Initialize and shut down](#3-initialize-and-shut-down)
+  - [4. Directory and logging](#4-directory-and-logging)
 - [Advanced Features](#advanced-features)
 - [Troubleshooting](#troubleshooting)
 - [See Also](#see-also)
@@ -42,6 +47,7 @@ The `NoireDatabase` system provides a lightweight SQLite-backed ORM-style layer 
 - **Relationships and validation** via model metadata
 - **Typed casting** for columns
 - **Transactions, caching, and query logging**
+- **Runs outside Dalamud** from the `NoireLib.Client` package
 
 ---
 
@@ -50,10 +56,13 @@ The `NoireDatabase` system provides a lightweight SQLite-backed ORM-style layer 
 ***❗ We will assume you have already initialized NoireLib in your plugin.
 If not, please refer to the [NoireLib documentation](https://github.com/Aspher0/NoireLib/blob/main/NoireLib/README.md).***
 
+Outside a plugin, start with [Using NoireDatabase outside Dalamud](#using-noiredatabase-outside-dalamud).
+
 ### Things to know and quick example
 
 To avoid boilerplate `GetColumn`/`SetColumn` accessors, mark your model as `partial` and use `partial` auto-properties with `[NoireDbColumn]`.
 The source generator will emit the accessors in a generated `*.g.cs` file while keeping the same class type.
+A non-nullable `string` column reads `string.Empty` when its value is NULL or unset; declare it `string?` to read null.
 
 All database models must inherit from `NoireDbModelBase<T>` and implement `DatabaseName`, `PrimaryKey` and `TableName`.
 Tables are created on demand when you query or save models.
@@ -472,11 +481,62 @@ PRAGMA user_version;
 
 ---
 
+## Using NoireDatabase outside Dalamud
+
+The database lives in `NoireLib.Client`, which targets `net8.0` and references no Dalamud assembly. Inside a plugin, `NoireLibMain.Initialize` covers steps 3 and 4.
+
+### 1. Reference the package
+
+`NoireLib.Client` carries the `[NoireDbColumn]` source generator. Its `partial` properties need C# 13, above the `net8.0` default.
+
+```
+dotnet add package NoireLib.Client
+```
+
+```xml
+<PropertyGroup>
+    <LangVersion>13</LangVersion>
+</PropertyGroup>
+```
+
+### 2. Ship the native library
+
+`System.Data.SQLite` calls the SQLite C API in a native library named `e_sqlite3` and ships none. Dalamud provides it to plugins. A standalone program puts `e_sqlite3.dll` next to its executable or under `runtimes/<rid>/native/`, from any SQLite build of that name.
+
+### 3. Initialize and shut down
+
+`NoireDatabase.Initialize(Assembly)` registers the assembly's `[DatabaseMigration]` migrations and opens the databases its models mark with `LoadDatabaseOnInit`. Call it once at startup, before any database opens. `NoireDatabase.DisposeAll()` closes every database at shutdown.
+
+```csharp
+using NoireLib.Database;
+
+NoireDatabase.Initialize(typeof(Program).Assembly);
+
+var profile = new ProfileModel { Name = "Noire", CreatedAt = DateTime.UtcNow };
+profile.Save();
+
+NoireDatabase.DisposeAll();
+```
+
+### 4. Directory and logging
+
+`NoireDatabase.DatabaseDirectory` is where a database file goes when no override names one, read when the database opens. It defaults to `Databases` under the entry assembly's folder in local application data (`%LOCALAPPDATA%\<entry assembly>\Databases` on Windows).
+`NoireDatabase.LogSink` receives the database system's own lines. Null, the default, discards them.
+
+```csharp
+NoireDatabase.DatabaseDirectory = Path.Combine(AppContext.BaseDirectory, "Data");
+NoireDatabase.LogSink = (level, message, exception) => Console.WriteLine($"{level}: {message} {exception}");
+```
+
+Inside a plugin, NoireLib sets `DatabaseDirectory` to `Databases` under the plugin's configuration directory and sends `LogSink` lines to its logger. Both stay assignable.
+
+---
+
 ## Advanced Features
 
 ### Preventing Preloading Databases at Initialization
 
-By default, databases are preloaded when the plugin loads, which avoids loading SQLite files during gameplay.
+By default, `NoireDatabase.Initialize` preloads databases when the plugin loads, which avoids loading SQLite files during gameplay.
 Set `LoadDatabaseOnInit` to `false` to prevent that if needed.
 
 ```csharp
@@ -505,6 +565,8 @@ var queries = db.GetQueries();
 ```
 
 ### Database Path Overrides
+
+`DatabaseDirectoryOverride` moves one database; `NoireDatabase.DatabaseDirectory` moves every database that has no override.
 
 ```csharp
 public sealed class ProfileModel : NoireDbModelBase<ProfileModel>
@@ -549,6 +611,14 @@ NoireDatabase.UseWriteAheadLogging = true;
 ### Casting issues
 - Ensure the column is included in `Casts`
 - Check that stored values match the expected type
+
+### Unable to load DLL 'e_sqlite3' (outside Dalamud)
+- Ship a native `e_sqlite3` library with the program, see [Ship the native library](#2-ship-the-native-library)
+- Match its architecture to the process (`win-x64` for a 64-bit program)
+
+### The file path of database 'X' could not be resolved
+- Outside Dalamud: set `NoireDatabase.DatabaseDirectory`, which is null in a process without a managed entry assembly
+- Inside a plugin: open databases only after `NoireLibMain.Initialize`
 
 ---
 

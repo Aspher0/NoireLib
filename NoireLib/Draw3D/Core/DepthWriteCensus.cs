@@ -10,7 +10,7 @@ namespace NoireLib.Draw3D.Core;
 // when it finishes and diffed against the previous read. Every read is a full copy and a synchronous map: the frame stalls.
 internal sealed unsafe class DepthWriteCensus : IDisposable
 {
-    private readonly record struct Entry(int Bind, uint Targets, DXGI_FORMAT Format, uint Width, uint Height, int Draws, int Changed, int Nearer, bool Snapshot);
+    private readonly record struct Entry(int Bind, uint Targets, DXGI_FORMAT Format, uint Width, uint Height, int Draws, int Changed, int Nearer, bool Snapshot, bool WaterSnapshot);
 
     private readonly List<Entry> entries = new();
     private ComPtr<ID3D11Texture2D> staging;
@@ -20,6 +20,7 @@ internal sealed unsafe class DepthWriteCensus : IDisposable
     private uint texHeight;
     private DXGI_FORMAT texFormat;
     private int snapshotBind = -1;
+    private int waterSnapshotBind = -1;
 
     public bool Active { get; private set; }
 
@@ -29,10 +30,13 @@ internal sealed unsafe class DepthWriteCensus : IDisposable
         previous = null;
         current = null;
         snapshotBind = -1;
+        waterSnapshotBind = -1;
         Active = true;
     }
 
     public void MarkSnapshot(int bind) => snapshotBind = bind;
+
+    public void MarkWaterSnapshot(int bind) => waterSnapshotBind = bind;
 
     public void OnBindFinished(RenderDevice device, nint depthTexture, int bind, uint targets, DXGI_FORMAT format, uint width, uint height, int draws)
     {
@@ -57,7 +61,7 @@ internal sealed unsafe class DepthWriteCensus : IDisposable
                 nearer++;
         }
 
-        entries.Add(new Entry(bind, targets, format, width, height, draws, changed, nearer, bind == snapshotBind));
+        entries.Add(new Entry(bind, targets, format, width, height, draws, changed, nearer, bind == snapshotBind, bind == waterSnapshotBind));
         (previous, current) = (current, previous);
     }
 
@@ -136,7 +140,7 @@ internal sealed unsafe class DepthWriteCensus : IDisposable
                 continue;
 
             writers++;
-            sb.AppendLine($"  {e.Bind,4} |  {e.Targets,2}  | {e.Format,-28} | {e.Width,4}x{e.Height,-4} | {e.Draws,5} | {e.Changed,10} | {e.Nearer,9}{(e.Snapshot ? "  <- opaque snapshot taken here" : string.Empty)}");
+            sb.AppendLine($"  {e.Bind,4} |  {e.Targets,2}  | {e.Format,-28} | {e.Width,4}x{e.Height,-4} | {e.Draws,5} | {e.Changed,10} | {e.Nearer,9}{(e.Snapshot ? "  <- opaque snapshot taken here" : e.WaterSnapshot ? "  <- water snapshot taken here" : string.Empty)}");
         }
 
         if (writers == 0)

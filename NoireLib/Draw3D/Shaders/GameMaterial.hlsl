@@ -2,6 +2,7 @@
 // Params0: xyz = dye colour, w = strength (0 = none).
 // Params2: x = normal map strength, y = specular strength, z = dye reference white (0 = multiply), w = 1 to ignore lighting.
 // AuxTex0 = normal map, AuxTex1 = specular/mask map. A strength of 0 means the map is not bound.
+// GAME_LIT: the colour is the game's own lighting of this surface.
 #include "Common.hlsli"
 
 // Colour maps sample encoded. Lighting runs linear and is re-encoded.
@@ -44,11 +45,15 @@ PsIn vs(VsIn v)
 
 float4 ps(PsIn i) : SV_Target
 {
-    // Alpha carries no coverage. An occluded pixel is discarded.
-    float vis = DepthVisibility(DisplayUv(i.svPos), i.clipZW.y, Params1.x);
-    if (vis < 0.5)
+    // Opaque, like Lit's opaque domain: the authored alpha carries no coverage, and the output's alpha is how much of
+    // the layer covers the game there. The part the world hides draws at the material's hidden opacity.
+    float vis = LayerVisibility(DisplayUv(i.svPos), i.clipZW.y, Params1.x, true);
+    if (vis <= 0.0)
         discard;
 
+#ifdef GAME_LIT
+    return float4((GameLitAt(i.svPos) + OverbrightPart(i.color.rgb)) * vis, vis);
+#else
     float4 texel = BaseTex.Sample(BaseSamp, i.uv);
 
     // The authored alpha is effectively two-valued.
@@ -95,5 +100,6 @@ float4 ps(PsIn i) : SV_Target
     float  facing = pow(saturate(dot(n, halfway)), gloss);
     shaded += LightColor.rgb * (facing * energy * saturate(spec.r) * max(Params2.y, 0.0) * direct / budget);
 
-    return float4(LinearToSrgb(shaded), 1.0);
+    return float4(LinearToSrgb(shaded) * vis, vis);
+#endif
 }

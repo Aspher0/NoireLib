@@ -11,6 +11,16 @@
 #define MaterialCeiling   Params2.w     // rtv1's top of range selects a mode
 #define DyeColorStrength  Params3       // rgb = dye colour, w = strength (0 = undyed)
 #define AlbedoOverride    OutlineColor  // rgb = flat albedo, a = how much it replaces the sampled albedo
+#define FadeStart         InvWorld._m00 // distance from the camera the material starts to fade at
+#define FadeEnd           InvWorld._m10 // and is gone at, no fade unless larger than FadeStart
+#define FadeFrame         EyePosTime.w  // 0 to 3, turns the fade pattern each frame
+
+// GBUFFER_GLTF: a glTF metallic-roughness material. BaseColor is linear, BaseTex sRGB, AuxTex0 the normal map,
+// AuxTex1 the ORM texture. The game's albedo target holds the square root of linear light.
+#define GltfMetallic      Params3.x
+#define GltfRoughness     Params3.y
+#define GltfNormalScale   Params3.z
+#define GltfOrmMode       Params3.w     // 0 = none, 1 = roughness and metallic, 2 = with occlusion
 
 // The albedo target holds encoded values. Only a dye goes through linear light. The colour map's alpha is a dye mask.
 float3 ApplyDye(float3 encodedAlbedo, float maskSource)
@@ -100,10 +110,68 @@ float3 ApplyNormalMapCotangent(float3 n, float2 uv, float3 worldPos, float3 tang
     return normalize(t * invMax * m.x + b * invMax * m.y + n * m.z);
 }
 
-GBufferOut ps(PsIn i)
+// An opaque target cannot blend. Alpha below 1 and the distance fade become a screen-door pattern, turned each frame,
+// which the game's temporal resolve averages into transparency, as it does for its own fading objects. The alpha is
+// the material's: a game model's vertex alpha is its baked occlusion (rtv3 blue), never coverage.
+void DitherFade(float4 svPos, float alpha)
 {
+    if (FadeEnd > FadeStart)
+        alpha *= 1.0 - saturate((svPos.w - FadeStart) / (FadeEnd - FadeStart));
+    if (alpha >= 0.999)
+        return;
+
+    static const float Bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+    uint turn = (uint)FadeFrame;
+    uint2 p = (uint2(svPos.xy) + uint2(turn, turn * 3u)) & 3u;
+    if (alpha * 16.0 <= Bayer[p.y * 4u + p.x] + 0.5)
+        discard;
+}
+
+#ifdef GBUFFER_GLTF
+GBufferOut ps(PsIn i, bool front : SV_IsFrontFace)
+{
+    DitherFade(i.svPos, BaseColor.a);
+    float3 linearAlbedo = SrgbToLinear(BaseTex.Sample(BaseSamp, i.uv).rgb) * i.color.rgb;
+
+    float metallic = saturate(GltfMetallic);
+    float roughness = saturate(GltfRoughness);
+    float ao = 1.0;
+    if (GltfOrmMode > 0.5)
+    {
+        float4 orm = AuxTex1.Sample(BaseSamp, i.uv);
+        roughness = saturate(roughness * orm.g);
+        metallic = saturate(metallic * orm.b);
+        if (GltfOrmMode > 1.5)
+            ao = saturate(orm.r);
+    }
+
+    float2 nxy = (AuxTex0.Sample(BaseSamp, i.uv).rg * 2.0) - 1.0;
+    float3 tangentNormal = float3(nxy, sqrt(saturate(1.0 - dot(nxy, nxy))));
+    float3 n = i.worldTangent.w != 0.0
+        ? ApplyNormalMapAuthored(i.worldNormal, i.worldTangent, tangentNormal, GltfNormalScale)
+        : ApplyNormalMap(i.worldNormal, i.worldPos, i.uv, tangentNormal, GltfNormalScale);
+    if (!front)
+        n = -n;
+
+    GBufferOut o;
+    o.normalId  = float4(n * 0.5 + 0.5, ShadingModelId);
+    o.material  = float4(min(float3(MaterialFallback.x, roughness, metallic), MaterialCeiling.xxx), 0.0);
+    o.albedo    = float4(sqrt(saturate(linearAlbedo)), 1.0);
+    float4 misc = MiscChannels;
+    misc.z = saturate(misc.z * ao);
+    o.misc      = misc;
+    o.geoNormal = float4(normalize(i.worldNormal) * 0.5 + 0.5, 0.0);
+    return o;
+}
+#else
+// A culled mesh only shows front faces. A two-sided one shows its back with the normal turned toward the camera.
+GBufferOut ps(PsIn i, bool front : SV_IsFrontFace)
+{
+    DitherFade(i.svPos, BaseColor.a);
     float3 albedo = i.color.rgb;
     float3 n = normalize(i.worldNormal);
+    if (!front)
+        n = -n;
 
 #ifdef GBUFFER_TEXTURED
     float4 texel = BaseTex.Sample(BaseSamp, i.uv);
@@ -147,3 +215,4 @@ GBufferOut ps(PsIn i)
     o.geoNormal = float4(encodedGeo, 0.0);
     return o;
 }
+#endif

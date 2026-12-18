@@ -13,8 +13,7 @@ public static class GameMaterialPipeline
 
     private static readonly System.Threading.Lock RegisterLock = new();
     private static bool registered;
-    private static bool missingSource;
-    private static bool warnedNotReady;
+    private static bool failed;
 
     /// <summary>Why the pipeline is unavailable (materials then fall back to the lit shader and ignore dye), or null when it is usable.</summary>
     public static string? Unavailable { get; private set; }
@@ -22,13 +21,14 @@ public static class GameMaterialPipeline
     /// <summary>Whether the pipeline is registered. Materials built earlier must be rebuilt.</summary>
     public static bool Ready => registered;
 
-    /// <summary>Registers the pipeline if needed. A missing shader resource fails permanently. A renderer not started yet is retried.</summary>
+    /// <summary>Registers the pipeline if needed. A missing or non-compiling shader fails permanently.</summary>
+    /// <returns>Whether the pipeline is usable.</returns>
     public static bool EnsureRegistered()
     {
         if (registered)
             return true;
 
-        if (missingSource)
+        if (failed)
             return false;
 
         lock (RegisterLock)
@@ -36,13 +36,13 @@ public static class GameMaterialPipeline
             if (registered)
                 return true;
 
-            if (missingSource)
+            if (failed)
                 return false;
 
             var source = ReadSource();
             if (source is null)
             {
-                missingSource = true;
+                failed = true;
                 Unavailable = $"The shader '{ResourceName}' is not embedded in this build of NoireLib.";
                 NoireLogger.LogError($"Game material pipeline disabled: {Unavailable}", LogPrefix);
                 return false;
@@ -55,13 +55,9 @@ public static class GameMaterialPipeline
                 return true;
             }
 
-            Unavailable = "The renderer has not started yet. The pipeline could not be registered.";
-            if (!warnedNotReady)
-            {
-                warnedNotReady = true;
-                NoireLogger.LogWarning($"Game material pipeline not registered yet: {Unavailable} Materials built now fall back to the lit shader.", LogPrefix);
-            }
-
+            failed = true;
+            Unavailable = $"The shader '{ResourceName}' did not compile.";
+            NoireLogger.LogError($"Game material pipeline disabled: {Unavailable} Materials fall back to the lit shader.", LogPrefix);
             return false;
         }
     }

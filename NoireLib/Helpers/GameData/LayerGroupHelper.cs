@@ -375,6 +375,8 @@ public static class LayerGroupHelper
     // The offset to the list counts from the field holding it, and the count follows it. Every PopRange in the game holds 20.
     // FileLayerGroupInstanceBgPart.OffsetColliderAnalyticData at +0x4C, relative to the instance, and the
     // FileLayerGroupAnalyticCollider it points at: material mask and id, type at +0x10, transform at +0x14, bounds at +0x38.
+    // The block is shared: later placements of the same part point back at the one written after the first, with a negative
+    // offset. Kugane's (628) jump-puzzle boards are 50 placements of three models over three blocks, 47 of them behind.
     private static LayerGroupAnalyticCollider? ReadAnalyticCollider(ReadOnlySpan<byte> file, int instance)
     {
         if (instance + 0x50 > file.Length)
@@ -382,7 +384,7 @@ public static class LayerGroupHelper
 
         var offset = BitConverter.ToInt32(file[(instance + 0x4C)..]);
         var at = instance + offset;
-        if (offset <= 0 || at + 0x50 > file.Length)
+        if (offset == 0 || at < 0 || at + 0x50 > file.Length)
             return null;
 
         var type = (AnalyticColliderType)BitConverter.ToInt32(file[(at + 0x10)..]);
@@ -395,6 +397,9 @@ public static class LayerGroupHelper
             MaterialMask = BitConverter.ToUInt32(file[at..]),
             MaterialId = BitConverter.ToUInt32(file[(at + 4)..]),
             Local = Compose(ReadVector(file, at + 0x14), ReadVector(file, at + 0x20), ReadVector(file, at + 0x2C)),
+            Translation = ReadVector(file, at + 0x14),
+            Rotation = ReadVector(file, at + 0x20),
+            Scale = ReadVector(file, at + 0x2C),
             BoundsMin = ReadVector(file, at + 0x38),
             BoundsMax = ReadVector(file, at + 0x44),
         };

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <PlatformTarget>x64</PlatformTarget>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <DefineConstants>$(DefineConstants);NOIRE_DRAW3D_DEMO_SHADER_PACK</DefineConstants>
+    <DalamudLibPath Condition="'$(DalamudLibPath)' == ''">$(AppData)\XIVLauncher\addon\Hooks\dev</DalamudLibPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\NoireLib\Draw3D\Core\ShaderCompiler.cs" Link="ShaderCompiler.cs" />
+    <Compile Include="..\..\NoireLib\Draw3D\Core\ShaderCompiler.Inputs.cs" Link="ShaderCompiler.Inputs.cs" />
+    <Compile Include="..\..\NoireDraw3DDemoPlugin\Shaders\DemoShaderPack.cs" Link="DemoShaderPack.cs" />
+    <Compile Include="..\..\NoireDraw3DDemoPlugin\Shaders\CompilerFingerprint.cs" Link="CompilerFingerprint.cs" />
+    <Compile Include="..\..\NoireLib\Draw3D\Core\ShaderInputLayout.cs" Link="ShaderInputLayout.cs" />
+    <Reference Include="TerraFX.Interop.Windows" HintPath="$(DalamudLibPath)\TerraFX.Interop.Windows.dll" />
+  </ItemGroup>
+</Project>

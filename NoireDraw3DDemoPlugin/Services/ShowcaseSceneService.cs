@@ -1,6 +1,7 @@
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.Types;
 using NoireDraw3DDemoPlugin.Helpers;
+using NoireDraw3DDemoPlugin.Remote;
 using NoireLib;
 using NoireLib.Draw3D;
 using NoireLib.Draw3D.Assets;
@@ -14,6 +15,7 @@ using NoireLib.Draw3D.Scene;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Diagnostics;
 using System.Numerics;
 using System.Threading.Tasks;
 
@@ -33,8 +35,64 @@ internal sealed class ShowcaseSceneService : IDisposable
     private SceneNode? iconDecal;     // material swapped in once loaded
     private GpuTexture? icon;
     private bool portalReady;
+    private bool cameraTraceArmed;
+
+    private readonly Vector3[] zigzag = new Vector3[6];
+    private readonly object cameraGate = new();
+    private FrameContext? cameraFrame;
+    private long cameraObserved;
+
+    internal Draw3DDemoRemote? Remote { get; set; }
+
+    internal Draw3DDemoSnapshot GetRemoteSnapshot()
+    {
+        FrameContext? frame;
+        lock (cameraGate)
+            frame = Stopwatch.GetElapsedTime(cameraObserved) < TimeSpan.FromSeconds(2) ? cameraFrame : null;
+
+        var spawned = IsSpawned;
+        var camera = spawned && frame is { } current ? Draw3DDemoCamera.Read(in current) : null;
+        var (entered, drawn, skipped, nearField, meshes) = NoireDraw3D.ShadowCastStats;
+        return new Draw3DDemoSnapshot(spawned, NoireDraw3D.Lighting.Source.ToString(), ImLighting?.ToString() ?? "Default",
+            NoireDraw3D.Diagnostics.GameLighting, camera, NoireDraw3D.Stats, new Draw3DDemoShadows(entered, drawn, skipped, nearField, meshes))
+        {
+            ReplayPerformance = NoireDraw3D.Diagnostics.ReplayPerformance,
+        };
+    }
 
     public bool IsSpawned => scene is { IsDisposed: false };
+
+    public LineJoin PathJoin { get; set; } = LineJoin.Miter;
+
+    public LineCap PathCap { get; set; } = LineCap.Butt;
+
+    public float PathWidth { get; set; } = 0.35f;
+
+    public float PathMiterLimit { get; set; } = 4f;
+
+    public int PathRoundSegments { get; set; } = 8;
+
+    public float PathDash { get; set; }
+
+    public float PathDashGap { get; set; }
+
+    public float PathDashSpeed { get; set; }
+
+    public bool PathGradient { get; set; }
+
+    public float PathOccludedAlpha { get; set; }
+
+    // Null: grounded shapes follow the Lighting page, flat ones stay unlit.
+    public LightingSource? ImLighting { get; set; }
+
+    public string PipelineStatus { get; private set; } = string.Empty;
+
+    // Registering the same name again replaces the pipeline live. A broken source disables only that pipeline.
+    public void RegisterPulse(bool broken)
+    {
+        pulseRegistered = NoireDraw3D.RegisterPipeline(PulsePipeline, broken ? PulseHlsl.Replace("sin(", "sine(") : PulseHlsl);
+        PipelineStatus = pulseRegistered ? "Compiled." : "Compile failed, the box draws nothing. The error is in /xllog.";
+    }
 
     public SceneEditor? Editor => editor;
 
@@ -132,6 +190,12 @@ internal sealed class ShowcaseSceneService : IDisposable
         e.SelectionOutline = new Vector4(1f, 0.85f, 0.2f, 1f);
         e.OutlineWidth = 4f;
 
+        if (!cameraTraceArmed)
+        {
+            cameraTraceArmed = true;
+            NoireDraw3D.Diagnostics.ArmCameraFrameTrace();
+        }
+
         Status = "Spawned around you. Left-click an object to select it, then drag the gizmo handles.";
     }
 
@@ -197,6 +261,17 @@ internal sealed class ShowcaseSceneService : IDisposable
         if (scene is not { IsDisposed: false })
             return;
 
+        if (Remote is { } remote)
+        {
+            lock (cameraGate)
+            {
+                cameraFrame = frame;
+                cameraObserved = Stopwatch.GetTimestamp();
+            }
+
+            remote.OnFrame(frame.FrameId);
+        }
+
         // The render view has no texture until it renders once.
         if (!portalReady && view?.Texture is { } viewTex && portalNode?.Renderer is { } portalRenderer)
         {
@@ -208,15 +283,43 @@ internal sealed class ShowcaseSceneService : IDisposable
         var t = frame.Time;
         var c = center + new Vector3(0f, 0f, -13f);
         var (sn, co) = MathF.SinCos(t);
-        im.DrawDonut(c, 2.2f, 2.7f, new Vector4(1f, 0.6f, 0.1f, 0.85f));
-        im.DrawSector(c, t, MathF.PI / 5f, 0f, 6f, new Vector4(1f, 0.2f, 0.2f, 0.45f));
+        var lit = new ImShapeStyle { LightingSource = ImLighting };
+        im.DrawDonut(c, 2.2f, 2.7f, new Vector4(1f, 0.6f, 0.1f, 0.85f), lit);
+        im.DrawSector(c, t, MathF.PI / 5f, 0f, 6f, new Vector4(1f, 0.2f, 0.2f, 0.45f), lit);
         im.DrawSphere(c + new Vector3(co * 3f, 2f, sn * 3f), 0.35f, new Vector4(0.3f, 0.85f, 1f, 1f), new ImShapeStyle { Additive = true });
-        im.DrawLine(c + new Vector3(co * 4f, 0.6f, sn * 4f), c + new Vector3(-co * 4f, 0.6f, -sn * 4f), 0.1f, new Vector4(0.6f, 1f, 0.7f, 0.9f), new ImShapeStyle { Placement = ImShapePlacement.Flat });
+        im.DrawLine(c + new Vector3(co * 4f, 0.6f, sn * 4f), c + new Vector3(-co * 4f, 0.6f, -sn * 4f), 0.1f, new Vector4(0.6f, 1f, 0.7f, 0.9f), lit with { Placement = ImShapePlacement.Flat });
+
+        // Sharp and shallow corners in one path.
+        var z = c + new Vector3(-5f, 1.2f, -5f);
+        zigzag[0] = z;
+        zigzag[1] = z + new Vector3(2f, 0f, 0f);
+        zigzag[2] = z + new Vector3(2.4f, 1.6f, 0f);
+        zigzag[3] = z + new Vector3(4.5f, 0f, 0f);
+        zigzag[4] = z + new Vector3(6f, 1.5f, 0f);
+        zigzag[5] = z + new Vector3(10f, 1.5f, 0f);
+        var pathStyle = new ImShapeStyle
+        {
+            Join = PathJoin,
+            Cap = PathCap,
+            MiterLimit = PathMiterLimit,
+            RoundSegments = PathRoundSegments,
+            DashLength = PathDash,
+            DashGap = PathDashGap,
+            DashSpeed = PathDashSpeed,
+            OccludedAlpha = PathOccludedAlpha,
+            LightingSource = ImLighting,
+        };
+        if (PathGradient)
+            im.DrawPath(zigzag, PathWidth, new LinearGradient(zigzag[0], zigzag[5], new Vector4(0.2f, 0.9f, 1f, 0.9f), new Vector4(1f, 0.2f, 0.6f, 0.9f)), closed: false, pathStyle);
+        else
+            im.DrawPath(zigzag, PathWidth, new Vector4(1f, 0.85f, 0.3f, 0.6f), closed: false, pathStyle);
     }
 
     // One Scene3D.Dispose frees its nodes, owned meshes, view and editor.
     public void Clear()
     {
+        lock (cameraGate)
+            cameraFrame = null;
         editor = null;       // owned by the scene
         view = null;         // owned by the scene
         portalNode = null;

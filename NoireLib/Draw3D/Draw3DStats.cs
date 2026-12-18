@@ -24,6 +24,9 @@ public readonly struct Draw3DStats
     /// <inheritdoc cref="FramesSkippedDisabled"/>
     public required long FramesSkippedEmpty { get; init; }
 
+    /// <summary>Frames skipped because <see cref="NoireDraw3D.LayerOpacity"/> was 0.</summary>
+    public required long FramesSkippedTransparent { get; init; }
+
     /// <summary>Frames not drawn because the game UI was hidden and <see cref="NoireDraw3D.KeepDrawingWhenUiHidden"/> is off.</summary>
     public required long FramesSkippedUiHidden { get; init; }
 
@@ -48,6 +51,15 @@ public readonly struct Draw3DStats
     /// <summary>Draw calls issued last frame.</summary>
     public required int DrawCalls { get; init; }
 
+    /// <summary>Retained shadow candidates checked for the last completed frame.</summary>
+    public int ShadowCandidates { get; init; }
+
+    /// <summary>Retained shadow casters queued for the last completed frame.</summary>
+    public int ShadowCastersQueued { get; init; }
+
+    /// <summary>Draw calls issued into native shadow maps in the last completed frame.</summary>
+    public int NativeShadowDrawCalls { get; init; }
+
     /// <summary>Instances drawn last frame across the instanced batches.</summary>
     public required int Instances { get; init; }
 
@@ -60,8 +72,11 @@ public readonly struct Draw3DStats
     /// <summary>Object constant-buffer uploads in the scene pass last frame, the cost <see cref="Draw3DPerformance.BatchedObjectConstants"/> collapses.</summary>
     public required int ObjectCbUpdates { get; init; }
 
-    /// <summary>Items culled by the frustum last frame.</summary>
+    /// <summary>Items and groups culled last frame, by the frustum, by size, by distance, by zero opacity or by occlusion.</summary>
     public required int CulledItems { get; init; }
+
+    /// <summary>Culling groups the game world fully hid last frame, under <see cref="Draw3DPerformance.OcclusionCulling"/>.</summary>
+    public required int OccludedGroups { get; init; }
 
     /// <summary>Items that survived culling last frame.</summary>
     public required int VisibleItems { get; init; }
@@ -93,6 +108,9 @@ public readonly struct Draw3DStats
     /// <summary>Camera-constant capture state: locked identity and health, or why it is inactive.</summary>
     public required string CameraCapture { get; init; }
 
+    /// <summary>Lighting with the game's lights: what the last frame captured and replayed, or why it is off.</summary>
+    public required string GameLighting { get; init; }
+
     /// <summary>Rolling GPU time of the scene pass in milliseconds, resolved a few frames late.</summary>
     public required float SceneGpuMs { get; init; }
 
@@ -102,7 +120,7 @@ public readonly struct Draw3DStats
     /// <summary>CPU time of the most recent <see cref="NoireDraw3D.Pick"/>, in microseconds.</summary>
     public required int LastPickMicros { get; init; }
 
-    /// <summary>Nodes visited by the most recent pick.</summary>
+    /// <summary>Node bounds the most recent pick tested against the ray.</summary>
     public required int LastPickNodes { get; init; }
 
     /// <summary>Meshes the most recent pick refined to exact triangles through a BVH query.</summary>
@@ -113,11 +131,13 @@ public readonly struct Draw3DStats
     public override string ToString() =>
         $"""
         Draw3D stats
-          frames: rendered {FramesRendered}, skipped (disabled {FramesSkippedDisabled}, init {FramesSkippedInitPending}, device {FramesSkippedNoDevice}, camera {FramesSkippedNoCamera}, size {FramesSkippedZeroSize}, empty {FramesSkippedEmpty}, ui-hidden {FramesSkippedUiHidden})
-          last frame: draws {DrawCalls}, batches {Batches}, instances {Instances}, tris {Triangles}, visible {VisibleItems}, culled {CulledItems}, objectCb updates {ObjectCbUpdates}
+          frames: rendered {FramesRendered}, skipped (disabled {FramesSkippedDisabled}, init {FramesSkippedInitPending}, device {FramesSkippedNoDevice}, camera {FramesSkippedNoCamera}, size {FramesSkippedZeroSize}, empty {FramesSkippedEmpty}, transparent {FramesSkippedTransparent}, ui-hidden {FramesSkippedUiHidden})
+          last frame: draws {DrawCalls}, batches {Batches}, instances {Instances}, tris {Triangles}, visible {VisibleItems}, culled {CulledItems} (occluded groups {OccludedGroups}), objectCb updates {ObjectCbUpdates}
           depth: available {DepthAvailable} ({DepthSource}), depth-off frames {DepthOffFrames} | camera fallback: {UsedFallbackCamera}
           opaque depth: {OpaqueDepthSource}, frames {OpaqueDepthFrames}, missed {OpaqueDepthMissedFrames}
           camera capture: {CameraCapture} | gpu-camera last frame: {UsedGpuCamera}, frames {GpuCameraFrames}, control-camera fallback frames {ControlCameraFrames}, refused at use {CameraRejectedAtUse}
+          game lighting: {GameLighting}
+          native shadows: {ShadowCandidates} retained candidates, {ShadowCastersQueued} retained queued, {NativeShadowDrawCalls} native draws
           protection rects: {ProtectRects} | disposed-asset draws: {DisposedAssetDraws} | Im dropped: {ImCommandsDropped}
           gpu: scene {SceneGpuMs:F3} ms, composite {CompositeGpuMs:F3} ms
           last pick: {LastPickMicros} us, {LastPickNodes} nodes, {LastPickRefined} refined

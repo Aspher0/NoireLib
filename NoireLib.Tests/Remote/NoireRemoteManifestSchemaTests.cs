@@ -13,6 +13,8 @@ namespace NoireLib.Tests;
 /// The document every generated artefact reads. One test per row of the type mapping, driven off real types, plus the
 /// two things the older type table got wrong and the schema had to fix.
 /// </summary>
+// Two tests start and publish on the process-wide listener: the suites that do run one at a time.
+[Collection("NoireRemote")]
 public sealed class NoireRemoteManifestSchemaTests
 {
     public enum Facing

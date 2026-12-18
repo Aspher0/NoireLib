@@ -13,6 +13,7 @@ public sealed unsafe class GpuTexture : IDisposable
 {
     private ComPtr<ID3D11ShaderResourceView> srv;
     private ComPtr<ID3D11Resource> resource;
+    private ComPtr<ID3D11Resource> shared;
     private ComPtr<IDXGIKeyedMutex> keyedMutex;
     private IDisposable? ownedWrap;
     private volatile bool disposed;
@@ -88,12 +89,15 @@ public sealed unsafe class GpuTexture : IDisposable
         return tex;
     }
 
-    internal static GpuTexture FromSharedResource(ID3D11Resource* sharedResource, ID3D11ShaderResourceView* srvPtr, int width, int height)
+    // Draws read the private copy; the shared resource is only touched under its mutex, by Refresh.
+    internal static GpuTexture FromSharedResource(ID3D11Resource* sharedResource, ID3D11Resource* copyResource, ID3D11ShaderResourceView* copySrv, int width, int height)
     {
         var tex = new GpuTexture(width, height);
         sharedResource->AddRef();
-        tex.resource.Attach(sharedResource);
-        tex.srv.Attach(srvPtr);
+        tex.shared.Attach(sharedResource);
+        copyResource->AddRef();
+        tex.resource.Attach(copyResource);
+        tex.srv.Attach(copySrv);
 
         if (ComPtrUtil.TryQi<IDXGIKeyedMutex>((IUnknown*)sharedResource, out var mutex))
             tex.keyedMutex = mutex;
@@ -101,19 +105,19 @@ public sealed unsafe class GpuTexture : IDisposable
         return tex;
     }
 
-    // Key 0, non-blocking.
-    internal void AcquireSync()
+    // Render thread. Takes the producer's latest frame when the mutex is free within a moment; otherwise the copy
+    // from the frame before stays, and nothing blinks.
+    internal void Refresh(ID3D11DeviceContext* ctx)
     {
         var m = keyedMutex.Get();
-        if (m != null)
-            m->AcquireSync(0, 0);
-    }
+        if (disposed || m == null)
+            return;
 
-    internal void ReleaseSync()
-    {
-        var m = keyedMutex.Get();
-        if (m != null)
-            m->ReleaseSync(0);
+        if (m->AcquireSync(0, 2) < 0)
+            return;
+
+        ctx->CopyResource(resource.Get(), shared.Get());
+        m->ReleaseSync(0);
     }
 
     /// <inheritdoc/>
@@ -127,10 +131,12 @@ public sealed unsafe class GpuTexture : IDisposable
         // An in-progress frame can never bind a freed view.
         var srvCopy = srv;
         var resCopy = resource;
+        var sharedCopy = shared;
         var mutexCopy = keyedMutex;
         var wrapCopy = ownedWrap;
         srv = default;
         resource = default;
+        shared = default;
         keyedMutex = default;
         ownedWrap = null;
 
@@ -138,6 +144,7 @@ public sealed unsafe class GpuTexture : IDisposable
         {
             srvCopy.Dispose();
             resCopy.Dispose();
+            sharedCopy.Dispose();
             mutexCopy.Dispose();
             wrapCopy?.Dispose();
         });

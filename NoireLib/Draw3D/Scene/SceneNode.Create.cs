@@ -69,6 +69,7 @@ public sealed partial class SceneNode
         {
             ThrowIfDestroyed();
             localRotation = Quaternion.Normalize(rotation * localRotation);
+            InvalidateGroupBounds(includeSelf: false);
             MarkDirty();
         }
 
@@ -110,6 +111,7 @@ public sealed partial class SceneNode
             }
 
             localRotation = worldRot;
+            InvalidateGroupBounds(includeSelf: false);
             MarkDirty();
         }
 

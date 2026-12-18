@@ -174,7 +174,7 @@ public class Draw3DMeshSimplifierTests
     // ---------------------------------------------------------------- LOD level selection
 
     private static Draw3DPerformance.Snapshot Snapshot(bool lod = true, float bias = 1f, float[]? radii = null)
-        => new(lod, bias, 0f, 0f, radii ?? new[] { 160f, 60f, 22f }, BatchedObjectConstants: false);
+        => new(lod, bias, 0f, 0f, radii ?? new[] { 160f, 60f, 22f }, BatchedObjectConstants: false, OcclusionMarginMeters: 0f, OcclusionMarginRadians: 0f);
 
     [Theory]
     [InlineData(300f, 0)] // above the first boundary: full detail

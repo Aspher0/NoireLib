@@ -21,7 +21,7 @@ internal struct OutlineCBData
     public Vector4 OutlineParams; // x = width px, yz = 1/viewport
 }
 
-// The blend writes RGB only. The target's alpha stays untouched.
+// By default the blend writes RGB only and the target's alpha stays untouched.
 internal sealed unsafe class Compositor : IDisposable
 {
     // Both snapshots are bit-identical outside the UI. A gentler gain shows the layer through semi-transparent HUD panels.
@@ -45,7 +45,8 @@ internal sealed unsafe class Compositor : IDisposable
         float layerOpacity,
         Vector4[] protectRects,
         float[] protectFactors,
-        int protectRectCount)
+        int protectRectCount,
+        bool coverAlpha = false)
     {
         compositeCb ??= GpuBuffer.CreateConstant(device, (uint)sizeof(CompositeCBData));
 
@@ -73,7 +74,7 @@ internal sealed unsafe class Compositor : IDisposable
         ctx->RSSetScissorRects(1, &scissor);
 
         var blendFactor = stackalloc float[4];
-        ctx->OMSetBlendState(cache.GetBlend(device, BlendKey.CompositeRgb), blendFactor, 0xFFFFFFFF);
+        ctx->OMSetBlendState(cache.GetBlend(device, coverAlpha ? BlendKey.CompositeCover : BlendKey.CompositeRgb), blendFactor, 0xFFFFFFFF);
         ctx->OMSetDepthStencilState(cache.GetDepth(device, DepthKey.Disabled), 0);
         ctx->RSSetState(cache.GetRaster(device, RasterKey.TwoSided));
 

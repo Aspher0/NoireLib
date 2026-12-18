@@ -28,6 +28,12 @@ public sealed unsafe class Mesh : IDisposable
     /// <summary>Conservative model-space bounding sphere.</summary>
     public BoundingSphere LocalBounds { get; }
 
+    /// <summary>Lower corner of the model-space bounding box.</summary>
+    public Vector3 LocalMin { get; }
+
+    /// <summary>Upper corner of the model-space bounding box.</summary>
+    public Vector3 LocalMax { get; }
+
     /// <summary>Optional debug name.</summary>
     public string? Name { get; }
 
@@ -136,6 +142,7 @@ public sealed unsafe class Mesh : IDisposable
         IndexCount = indices.Length;
         Uses32BitIndices = false;
         LocalBounds = BoundingSphere.FromVertices(vertices);
+        (LocalMin, LocalMax) = Extent(vertices);
         Name = name;
 
         var device = NoireDraw3D.RequireDevice();
@@ -164,6 +171,7 @@ public sealed unsafe class Mesh : IDisposable
         IndexCount = indices.Length;
         Uses32BitIndices = true;
         LocalBounds = BoundingSphere.FromVertices(vertices);
+        (LocalMin, LocalMax) = Extent(vertices);
         Name = name;
 
         var device = NoireDraw3D.RequireDevice();
@@ -177,6 +185,21 @@ public sealed unsafe class Mesh : IDisposable
             CpuVertices = vertices;
             CpuIndices32 = indices;
         }
+    }
+
+    private static (Vector3 Min, Vector3 Max) Extent(Vertex3D[] vertices)
+    {
+        if (vertices.Length == 0)
+            return (Vector3.Zero, Vector3.Zero);
+
+        Vector3 min = vertices[0].Position, max = vertices[0].Position;
+        foreach (ref readonly var v in vertices.AsSpan())
+        {
+            min = Vector3.Min(min, v.Position);
+            max = Vector3.Max(max, v.Position);
+        }
+
+        return (min, max);
     }
 
     /// <inheritdoc/>

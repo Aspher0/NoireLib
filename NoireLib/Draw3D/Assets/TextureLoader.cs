@@ -35,6 +35,98 @@ public static class TextureLoader
         return tex;
     }
 
+    /// <summary>
+    /// Bridges a Dalamud texture wrap like <see cref="FromWrap"/>, first expanding a grayscale or alpha-only
+    /// image to four channels. A single-channel texture otherwise samples as red.
+    /// </summary>
+    /// <param name="wrap">The source wrap. Can be disposed freely after this call.</param>
+    /// <param name="ct">Optional cancellation token.</param>
+    /// <returns>The texture, or null when the handle is not a D3D11 SRV (logged once).</returns>
+    public static async Task<GpuTexture?> FromWrapAsync(IDalamudTextureWrap wrap, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(wrap);
+        NoireDraw3D.EnsureInitialized();
+
+        if (!IsSingleChannel((int)ReadFormat(wrap)))
+            return FromWrap(wrap);
+
+        try
+        {
+            var (spec, data) = await NoireService.TextureReadbackProvider.GetRawImageAsync(wrap, leaveWrapOpen: true, cancellationToken: ct).ConfigureAwait(false);
+            var rgba = ExpandToRgba(data, spec.Width, spec.Height, spec.Pitch, spec.DxgiFormat);
+            if (rgba != null)
+                return FromRgba(rgba, spec.Width, spec.Height);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            NoireLogger.LogError(ex, "TextureLoader: a single-channel image could not be expanded. It samples as red.", "[Draw3D] ");
+        }
+
+        return FromWrap(wrap);
+    }
+
+    private static unsafe DXGI_FORMAT ReadFormat(IDalamudTextureWrap wrap)
+    {
+        if (!ComPtrUtil.TryQi<ID3D11ShaderResourceView>((IUnknown*)(nint)wrap.Handle.Handle, out var srv))
+            return DXGI_FORMAT.DXGI_FORMAT_UNKNOWN;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+        srv.Get()->GetDesc(&desc);
+        srv.Dispose();
+        return desc.Format;
+    }
+
+    // DXGI format values, as Dalamud's raw image specification carries them.
+    internal const int FormatR8G8 = (int)DXGI_FORMAT.DXGI_FORMAT_R8G8_UNORM;
+    internal const int FormatR16 = (int)DXGI_FORMAT.DXGI_FORMAT_R16_UNORM;
+    internal const int FormatR8 = (int)DXGI_FORMAT.DXGI_FORMAT_R8_UNORM;
+    internal const int FormatA8 = (int)DXGI_FORMAT.DXGI_FORMAT_A8_UNORM;
+
+    internal static bool IsSingleChannel(int format) => format is FormatR8 or FormatA8 or FormatR8G8 or FormatR16;
+
+    // Gray goes to all three color channels. A second channel, or an alpha-only image, is the alpha.
+    internal static byte[]? ExpandToRgba(ReadOnlySpan<byte> data, int width, int height, int pitch, int format)
+    {
+        var bytesPerPixel = format is FormatR8 or FormatA8 ? 1 : 2;
+        if (!IsSingleChannel(format) || width <= 0 || height <= 0 || pitch < width * bytesPerPixel || data.Length < (pitch * (height - 1)) + (width * bytesPerPixel))
+            return null;
+
+        var rgba = new byte[width * height * 4];
+        for (var y = 0; y < height; y++)
+        {
+            var row = data.Slice(y * pitch, width * bytesPerPixel);
+            var o = y * width * 4;
+            for (var x = 0; x < width; x++, o += 4)
+            {
+                byte gray, alpha = 255;
+                switch (format)
+                {
+                    case FormatA8:
+                        gray = 255;
+                        alpha = row[x];
+                        break;
+                    case FormatR8G8:
+                        gray = row[x * 2];
+                        alpha = row[(x * 2) + 1];
+                        break;
+                    case FormatR16:
+                        gray = row[(x * 2) + 1]; // little-endian high byte
+                        break;
+                    default:
+                        gray = row[x];
+                        break;
+                }
+
+                rgba[o] = gray;
+                rgba[o + 1] = gray;
+                rgba[o + 2] = gray;
+                rgba[o + 3] = alpha;
+            }
+        }
+
+        return rgba;
+    }
+
     /// <summary>Creates a texture from raw RGBA8 pixels (synchronous, any thread).</summary>
     /// <param name="rgbaPixels">Pixel data, row-major, width*height*4 bytes.</param>
     /// <param name="width">Width in pixels.</param>
@@ -49,7 +141,7 @@ public static class TextureLoader
     {
         NoireDraw3D.EnsureInitialized();
         using var wrap = await NoireService.TextureProvider.CreateFromImageAsync(await System.IO.File.ReadAllBytesAsync(path, ct), cancellationToken: ct).ConfigureAwait(false);
-        return FromWrap(wrap);
+        return await FromWrapAsync(wrap, ct).ConfigureAwait(false);
     }
 
     /// <summary>Decodes image bytes (.png, .tex, and other well-known formats).</summary>
@@ -59,7 +151,7 @@ public static class TextureLoader
     {
         NoireDraw3D.EnsureInitialized();
         using var wrap = await NoireService.TextureProvider.CreateFromImageAsync(bytes, cancellationToken: ct).ConfigureAwait(false);
-        return FromWrap(wrap);
+        return await FromWrapAsync(wrap, ct).ConfigureAwait(false);
     }
 
     /// <summary>Loads a game icon by id.</summary>
@@ -124,16 +216,32 @@ public static unsafe class ExternalTexture
         D3D11_TEXTURE2D_DESC desc;
         texture->GetDesc(&desc);
 
-        ID3D11ShaderResourceView* srv = null;
-        if (device.Device->CreateShaderResourceView((ID3D11Resource*)texture, null, &srv) < 0 || srv == null)
+        // The draws read a private copy, refreshed under the producer's mutex once per frame.
+        var copyDesc = desc;
+        copyDesc.MiscFlags = 0;
+        copyDesc.Usage = D3D11_USAGE.D3D11_USAGE_DEFAULT;
+        copyDesc.BindFlags = (uint)D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE;
+        copyDesc.CPUAccessFlags = 0;
+        ID3D11Texture2D* copy = null;
+        if (device.Device->CreateTexture2D(&copyDesc, null, &copy) < 0 || copy == null)
         {
             texture->Release();
-            NoireLogger.LogError("ExternalTexture: CreateShaderResourceView failed on the shared resource.", "[Draw3D] ");
+            NoireLogger.LogError("ExternalTexture: the private copy of the shared resource could not be created.", "[Draw3D] ");
             return null;
         }
 
-        var result = GpuTexture.FromSharedResource((ID3D11Resource*)texture, srv, (int)desc.Width, (int)desc.Height);
-        texture->Release(); // FromSharedResource AddRef'd
+        ID3D11ShaderResourceView* srv = null;
+        if (device.Device->CreateShaderResourceView((ID3D11Resource*)copy, null, &srv) < 0 || srv == null)
+        {
+            copy->Release();
+            texture->Release();
+            NoireLogger.LogError("ExternalTexture: CreateShaderResourceView failed on the shared resource's copy.", "[Draw3D] ");
+            return null;
+        }
+
+        var result = GpuTexture.FromSharedResource((ID3D11Resource*)texture, (ID3D11Resource*)copy, srv, (int)desc.Width, (int)desc.Height);
+        copy->Release();
+        texture->Release(); // FromSharedResource AddRef'd both
         return result;
     }
 }

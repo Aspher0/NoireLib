@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -139,63 +140,77 @@ internal sealed class HttpServer : IDisposable
 
                 var stream = client.GetStream();
                 open = stream;
+                var first = true;
 
-                using var headerDeadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-                headerDeadline.CancelAfter(options.HeaderReadTimeout);
-
-                var headers = await HttpRequestParser.ReadHeadersAsync(stream, options, headerDeadline.Token).ConfigureAwait(false);
-
-                if (headers.Failure != null)
+                while (true)
                 {
-                    await HttpResponseWriter.WriteFailureAsync(stream, headers.Failure, context.Instance, null, lifetime.Token).ConfigureAwait(false);
-                    return;
+                    // The first request comes with the connection; a later one may come any time within the keep-alive timeout.
+                    using var headerDeadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                    headerDeadline.CancelAfter(first ? options.HeaderReadTimeout : options.KeepAliveTimeout);
+                    first = false;
+
+                    var headers = await HttpRequestParser.ReadHeadersAsync(stream, options, headerDeadline.Token).ConfigureAwait(false);
+
+                    if (headers.Closed)
+                        return;
+
+                    if (headers.Failure != null)
+                    {
+                        await HttpResponseWriter.WriteFailureAsync(stream, headers.Failure, context.Instance, null, lifetime.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var request = headers.Request!;
+                    var refusal = gate.CheckHeaders(request, options, token, Port, isLoopback, remoteAddress, out var signed);
+
+                    if (refusal != null)
+                    {
+                        await HttpResponseWriter.WriteFailureAsync(stream, refusal, context.Instance, null, lifetime.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var bodyFailure = await HttpRequestParser.ReadBodyAsync(stream, headers, headerDeadline.Token).ConfigureAwait(false);
+
+                    if (bodyFailure != null)
+                    {
+                        await HttpResponseWriter.WriteFailureAsync(stream, bodyFailure, context.Instance, null, lifetime.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    refusal = gate.CheckBody(request, options, remoteAddress, signed);
+
+                    if (refusal != null)
+                    {
+                        await HttpResponseWriter.WriteFailureAsync(stream, refusal, context.Instance, null, lifetime.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var outcome = await route(request, isLoopback, lifetime.Token).ConfigureAwait(false);
+
+                    if (outcome.Adopt != null)
+                    {
+                        // The callee owns the client from here.
+                        adopted = true;
+                        await AdoptAsync(outcome.Adopt, client, stream, headers.Carried, isLoopback, remoteAddress).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (outcome.Write != null)
+                    {
+                        // The connection closes when it returns.
+                        await outcome.Write(stream, lifetime.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var keepAlive = KeepsAlive(request, headers);
+
+                    await HttpResponseWriter.WriteAsync(
+                        stream, outcome.Status, outcome.Body, context.Instance, outcome.RetryAfterSeconds, outcome.IsIdempotentReplay,
+                        outcome.ExtraHeaders, keepAlive, lifetime.Token).ConfigureAwait(false);
+
+                    if (!keepAlive)
+                        return;
                 }
-
-                var request = headers.Request!;
-                var refusal = gate.CheckHeaders(request, options, token, Port, isLoopback, remoteAddress, out var signed);
-
-                if (refusal != null)
-                {
-                    await HttpResponseWriter.WriteFailureAsync(stream, refusal, context.Instance, null, lifetime.Token).ConfigureAwait(false);
-                    return;
-                }
-
-                var bodyFailure = await HttpRequestParser.ReadBodyAsync(stream, headers, headerDeadline.Token).ConfigureAwait(false);
-
-                if (bodyFailure != null)
-                {
-                    await HttpResponseWriter.WriteFailureAsync(stream, bodyFailure, context.Instance, null, lifetime.Token).ConfigureAwait(false);
-                    return;
-                }
-
-                refusal = gate.CheckBody(request, options, remoteAddress, signed);
-
-                if (refusal != null)
-                {
-                    await HttpResponseWriter.WriteFailureAsync(stream, refusal, context.Instance, null, lifetime.Token).ConfigureAwait(false);
-                    return;
-                }
-
-                var outcome = await route(request, isLoopback, lifetime.Token).ConfigureAwait(false);
-
-                if (outcome.Adopt != null)
-                {
-                    // The callee owns the client from here.
-                    adopted = true;
-                    await AdoptAsync(outcome.Adopt, client, stream, headers.Carried, isLoopback, remoteAddress).ConfigureAwait(false);
-                    return;
-                }
-
-                if (outcome.Write != null)
-                {
-                    // The connection closes when it returns.
-                    await outcome.Write(stream, lifetime.Token).ConfigureAwait(false);
-                    return;
-                }
-
-                await HttpResponseWriter.WriteAsync(
-                    stream, outcome.Status, outcome.Body, context.Instance, outcome.RetryAfterSeconds, outcome.IsIdempotentReplay,
-                    outcome.ExtraHeaders, lifetime.Token).ConfigureAwait(false);
             }
             finally
             {
@@ -234,6 +249,15 @@ internal sealed class HttpServer : IDisposable
     }
 
     // Slot, registration, then the 101. Any failure ends as a closed socket.
+    // An HTTP/1.1 caller that did not ask to close, with nothing sent past its body, may send its next request on the
+    // connection; the answer then says keep-alive.
+    private bool KeepsAlive(HttpRequestData request, HttpHeaderReadResult headers)
+        => options.KeepAliveTimeout > TimeSpan.Zero
+            && !lifetime.IsCancellationRequested
+            && string.Equals(request.Version, "HTTP/1.1", StringComparison.Ordinal)
+            && !(request.Header("connection") ?? "").Split(',').Any(token => string.Equals(token.Trim(), "close", StringComparison.OrdinalIgnoreCase))
+            && headers.Filled - headers.BodyStart <= request.DeclaredBodyLength;
+
     private async Task AdoptAsync(
         Func<HttpConnectionAdoption, Task> adopt, TcpClient client, System.IO.Stream stream, ReadOnlyMemory<byte> carried, bool isLoopback, string remoteAddress)
     {

@@ -20,6 +20,8 @@ public readonly record struct ImShapeStyle
     private readonly float? fillOpacity;
     private readonly float? decalHeight;
     private readonly int? segments;
+    private readonly float? miterLimit;
+    private readonly int? roundSegments;
 
     /// <summary>Ground-projected decal (the default) or flat mesh.</summary>
     public ImShapePlacement Placement { get; init; }
@@ -53,6 +55,12 @@ public readonly record struct ImShapeStyle
     /// <summary>Whether water and other surfaces drawn after the game's opaque pass hide this shape, null following <see cref="NoireDraw3D.TranslucentOcclusion"/>.</summary>
     public Enums.TranslucentOcclusion? TranslucentOcclusion { get; init; }
 
+    /// <summary>
+    /// Which lights shade the shape. Null follows <see cref="Draw3DLighting.Source"/> for grounded shapes and keeps flat
+    /// ones unlit. Additive shapes stay unlit.
+    /// </summary>
+    public Enums.LightingSource? LightingSource { get; init; }
+
     /// <summary>Flat shapes only: draws over other Draw3D objects while occluded by the game world. Ignored with <see cref="IgnoreDepth"/>.</summary>
     public bool OnTopOfObjects { get; init; }
 
@@ -74,5 +82,64 @@ public readonly record struct ImShapeStyle
     {
         get => segments ?? 64;
         init => segments = value;
+    }
+
+    /// <summary>Flat shapes only: opacity kept where the game world hides the shape, from 0 (hidden, the default) to 1.</summary>
+    public float OccludedAlpha { get; init; }
+
+    /// <summary>Flat shapes only: how far behind a game surface the shape still counts as in front of it, in world units.</summary>
+    public float OcclusionTolerance { get; init; }
+
+    /// <summary>Flat shapes only: distance from the camera, in world units, at which the hidden part starts to fade out of <see cref="OccludedAlpha"/>. No fade unless <see cref="OccludedFadeEnd"/> is larger.</summary>
+    public float OccludedFadeStart { get; init; }
+
+    /// <summary>Flat shapes only: distance from the camera, in world units, at which the hidden part is gone.</summary>
+    public float OccludedFadeEnd { get; init; }
+
+    /// <summary>Flat shapes only: depth behind the surface hiding it, in world units, at which the hidden part starts to fade out. No fade unless <see cref="OccludedDepthFadeEnd"/> is larger.</summary>
+    public float OccludedDepthFadeStart { get; init; }
+
+    /// <summary>Flat shapes only: depth behind the surface hiding it, in world units, at which the hidden part is gone.</summary>
+    public float OccludedDepthFadeEnd { get; init; }
+
+    /// <summary>Flat shapes only: distance from the camera, in world units, at which the shape starts to fade out. No fade unless <see cref="FadeEnd"/> is larger.</summary>
+    public float FadeStart { get; init; }
+
+    /// <summary>Flat shapes only: distance from the camera, in world units, at which the shape is fully faded out.</summary>
+    public float FadeEnd { get; init; }
+
+    /// <summary>Flat shapes only: which game surfaces may hide the shape, null for all of them.</summary>
+    public OcclusionFilter? Occlusion { get; init; }
+
+    /// <summary>Lines and paths only: length of each dash in world units, 0 (the default) for a solid stroke.</summary>
+    public float DashLength { get; init; }
+
+    /// <summary>Lines and paths only: length of the gap between dashes in world units, 0 meaning the dash length.</summary>
+    public float DashGap { get; init; }
+
+    /// <summary>Lines and paths only: how far the dashes are shifted along the path, in world units.</summary>
+    public float DashPhase { get; init; }
+
+    /// <summary>Lines and paths only: how fast the dashes travel along the path, in world units per second.</summary>
+    public float DashSpeed { get; init; }
+
+    /// <summary>Lines and paths only: how corners between segments are filled.</summary>
+    public Enums.LineJoin Join { get; init; }
+
+    /// <summary>Open lines and paths only: how both ends are finished.</summary>
+    public Enums.LineCap Cap { get; init; }
+
+    /// <summary>Longest <see cref="Enums.LineJoin.Miter"/> corner as a multiple of the half width before it is beveled (default 4).</summary>
+    public float MiterLimit
+    {
+        get => miterLimit ?? 4f;
+        init => miterLimit = value;
+    }
+
+    /// <summary>Segments per half turn of a round join or cap, 1 to 32 (default 8).</summary>
+    public int RoundSegments
+    {
+        get => roundSegments ?? 8;
+        init => roundSegments = value;
     }
 }

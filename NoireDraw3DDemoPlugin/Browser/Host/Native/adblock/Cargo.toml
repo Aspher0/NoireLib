@@ -1,0 +1,20 @@
+[package]
+name = "noire_adblock"
+version = "0.1.0"
+edition = "2021"
+description = "C ABI over Brave's adblock-rust engine for NoireLib.BrowserHost."
+license = "MPL-2.0"
+
+[lib]
+name = "noire_adblock"
+crate-type = ["cdylib"]
+
+[dependencies]
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+serde_json = "1"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1

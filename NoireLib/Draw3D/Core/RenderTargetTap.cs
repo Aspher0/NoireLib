@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
 
@@ -18,6 +19,10 @@ internal sealed unsafe class RenderTargetTap : IDisposable
     private const int SlotDrawInstanced = 21;
     private const int SlotOmSetRenderTargets = 33;
     private const int SlotRsSetViewports = 44;
+    private const int SlotCopySubresourceRegion = 46;
+    private const int SlotCopyResource = 47;
+    private const int SlotClearRenderTargetView = 50;
+    private const int SlotClearDepthStencilView = 53;
     private const int MaxBinds = 640;
     private const int MaxMultiBinds = 32;
     private const int MaxTargetsPerBind = 8;
@@ -37,6 +42,14 @@ internal sealed unsafe class RenderTargetTap : IDisposable
     private delegate void DrawInstancedFn(nint context, uint vertexCountPerInstance, uint instanceCount, uint startVertex, uint startInstance);
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate void RsSetViewportsFn(nint context, uint numViewports, nint pViewports);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void ClearRenderTargetViewFn(nint context, nint rtv, nint color);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void ClearDepthStencilViewFn(nint context, nint dsv, uint flags, float depth, byte stencil);
+
+    private delegate void CopyResourceFn(nint context, nint destination, nint source);
+
+    private delegate void CopySubresourceRegionFn(nint context, nint destination, uint destinationSubresource, uint x, uint y, uint z, nint source, uint sourceSubresource, nint sourceBox);
 
     private readonly record struct Bind(uint NumViews, nint Rtv0Resource, DXGI_FORMAT Format, uint Width, uint Height, bool HasDsv, bool IsBackbuffer, int DrawCount);
 
@@ -48,6 +61,16 @@ internal sealed unsafe class RenderTargetTap : IDisposable
     private NoireHook<DrawIndexedInstancedFn>? drawIndexedInstancedHook;
     private NoireHook<DrawInstancedFn>? drawInstancedHook;
     private NoireHook<RsSetViewportsFn>? rsSetViewportsHook;
+    private NoireHook<ClearRenderTargetViewFn>? clearRtvHook;
+    private NoireHook<ClearDepthStencilViewFn>? clearDsvHook;
+    private ClearDepthStencilViewFn? clearDsvDetour;
+    private NoireHook<CopyResourceFn>? copyResourceHook;
+    private CopyResourceFn? copyResourceDetour;
+    private NoireHook<CopySubresourceRegionFn>? copyRegionHook;
+    private CopySubresourceRegionFn? copyRegionDetour;
+
+    // Above 0 while this tap's own callbacks copy textures on the game's context: those copies are not the game's.
+    private int ownWork;
     private RenderDevice? device;
     private OmSetRenderTargetsFn? omDetour;
     private DrawIndexedFn? drawIndexedDetour;
@@ -55,12 +78,14 @@ internal sealed unsafe class RenderTargetTap : IDisposable
     private DrawIndexedInstancedFn? drawIndexedInstancedDetour;
     private DrawInstancedFn? drawInstancedDetour;
     private RsSetViewportsFn? rsSetViewportsDetour;
+    private ClearRenderTargetViewFn? clearRtvDetour;
     private nint gameContext;
 
     private readonly Bind[] binds = new Bind[MaxBinds];
     private int bindCount;
 
     private ShadowProbe? shadowProbe;
+    private Func<string>? onShadowProbeSummary;
 
     private readonly int[] multiBindAt = new int[MaxMultiBinds];
     private readonly TargetInfo[] multiBindTargets = new TargetInfo[MaxMultiBinds * MaxTargetsPerBind];
@@ -69,6 +94,8 @@ internal sealed unsafe class RenderTargetTap : IDisposable
     private int drawCounter;
     private volatile int state; // 0 = idle, 1 = warming up, 2 = capturing
     private int warmupLeft;
+    private readonly object bindArmGate = new();
+    private Draw3DReportRequest? bindReport;
 
     // Each dump is a full-resolution copy and a synchronous map. The frame stalls.
     private const int MaxFrameDumps = 16;
@@ -89,7 +116,9 @@ internal sealed unsafe class RenderTargetTap : IDisposable
     private nint lastNonBackbufferRtv;
     private int presentBufferBinds;
     private int presentBufferBindsLastFrame;
-    private bool injectedThisFrame;
+    private bool attemptedThisFrame;
+    private bool acceptedThisFrame;
+    private bool acceptedLastFrame;
     private bool sawDepthBindLastFrame;
     private int injectedAtBind;
     private int injectedAtBindLastFrame;
@@ -150,6 +179,44 @@ internal sealed unsafe class RenderTargetTap : IDisposable
 
     public bool SuppressSelf;
 
+    // Records the game's lighting draws of each frame for Route A to replay.
+    public GameDrawCapture? LightingCapture { get; set; }
+
+    public bool LightingCaptureEnabled
+    {
+        get => lightingCaptureEnabled;
+        set
+        {
+            if (lightingCaptureEnabled == value)
+                return;
+
+            lightingCaptureEnabled = value;
+            RefreshOmHookState();
+        }
+    }
+
+    private bool lightingCaptureEnabled;
+    private bool lightingPrewarmChecked;
+    private bool lightingPrewarmFaulted;
+    private Action? OnLightingPrewarm;
+
+    internal void SetLightingPrewarm(Action? prewarm)
+    {
+        if (lightingPrewarmFaulted)
+            prewarm = null;
+        if (OnLightingPrewarm == prewarm)
+            return;
+
+        OnLightingPrewarm = prewarm;
+        RefreshOmHookState();
+    }
+
+    internal bool ShadowProbeCapturing => shadowProbe is { Armed: true };
+
+    internal bool HasAuxiliaryWork => state != 0 || ShadowProbeCapturing || lightingCaptureEnabled || gbufferInjectionEnabled
+        || shadowInjectionEnabled || opaqueDepthEnabled || InjectOrdinal != 0 || OpaqueDepthBind != 0 || WaterDepthBind != 0
+        || Capture is { FullCaptureArmed: true } or { WriteLogArmed: true };
+
     public bool IsInjecting => injecting;
 
     public CameraConstantCapture? Capture;
@@ -188,6 +255,44 @@ internal sealed unsafe class RenderTargetTap : IDisposable
     private int opaqueDepthAtBind = -1;
     private int opaqueDepthAtBindLastFrame = -1;
 
+    // Draws into the G-buffer once per frame, right after the opaque snapshot of a G-buffer bind: meshes drawn above
+    // everything, then game-lit decals.
+    public Action<nint>? GBufferEndInjector { get; set; }
+
+    // Hands the game's ambient occlusion passes our merged depth and normals. Null when nothing asks for it.
+    public GameAoMerge? AoMerge { get; set; }
+
+    // Draws Draw3D's lights into the game's light textures, as its first lit composite draw is about to run.
+    public Action<nint>? LightInjector { get; set; }
+
+    internal delegate void GameDrawObserver(nint context, in GameDrawCapture.DrawArgs args);
+
+    // Each game draw of the G-buffer pass, once it ran, its state still bound: Draw3D lights' shadows redraw it.
+    internal GameDrawObserver? GBufferDrawObserver { get; set; }
+
+    // Set while the game's bound targets are its G-buffer over the scene depth.
+    private bool inGBufferBind;
+
+    // Copies G-buffer targets as each G-buffer bind ends, right after the opaque snapshot. The last one of the frame wins.
+    public Func<nint, bool>? GBufferSnapshotter { get; set; }
+
+    private bool gbufferEndDoneThisFrame;
+
+    // The water surface's depth: the scene depth as the water pass ends. Whatever the game draws over the water after
+    // that (an emote prop in the hand) is nearer than this copy, and must occlude what is under the water.
+    public Func<nint, bool>? WaterDepthSnapshotter { get; set; }
+
+    // 0 takes it as the first single-target bind after the opaque snapshot whose draws write the depth ends. A
+    // positive value takes it as that bind index ends, counted like the rtlog.
+    public int WaterDepthBind { get; set; }
+
+    private bool waterDepthThisFrame;
+    private bool waterDepthLastFrame;
+    private int waterDepthAtBind = -1;
+    private int waterDepthAtBindLastFrame = -1;
+    private bool boundBindWritesDepth;
+    private readonly Dictionary<nint, bool> depthStencilWrites = new();
+
     // Game binds this frame, the index of the bind currently applied.
     private int frameBindIndex = -1;
     private bool boundMainDepth;
@@ -198,6 +303,8 @@ internal sealed unsafe class RenderTargetTap : IDisposable
 
     // Still readable at present time, with the game's native UI drawn into it.
     public nint PresentBuffer => presentBuffer;
+
+    public bool PreUiCallbackSucceeded => acceptedLastFrame;
 
     public int PresentBufferBindsLastFrame => presentBufferBindsLastFrame;
 
@@ -212,13 +319,21 @@ internal sealed unsafe class RenderTargetTap : IDisposable
 
     public string InjectionDescription => injectedByLastFrame == InjectRule.None
         ? $"not injected ({presentBufferBindsLastFrame} present-buffer binds)"
-        : $"{injectedByLastFrame} at bind {injectedAtBindLastFrame} of {presentBufferBindsLastFrame}";
+        : $"{(acceptedLastFrame ? string.Empty : "rejected ")}{injectedByLastFrame} at bind {injectedAtBindLastFrame} of {presentBufferBindsLastFrame}";
 
     // 0 places the layer automatically. The pass count changes with the upscaler, glare, dynamic resolution and group pose.
     public int InjectOrdinal { get; set; }
 
     // At present time the frame has just ended: the flag latched at the boundary answers for it.
     public bool HasOpaqueDepth(bool afterFrameBoundary) => afterFrameBoundary ? opaqueDepthLastFrame : opaqueDepthThisFrame;
+
+    public bool HasWaterDepth(bool afterFrameBoundary) => afterFrameBoundary ? waterDepthLastFrame : waterDepthThisFrame;
+
+    public string WaterDepthDescription => !opaqueDepthEnabled || WaterDepthSnapshotter == null
+        ? "off"
+        : waterDepthLastFrame
+            ? $"taken as bind {waterDepthAtBindLastFrame} ended ({(WaterDepthBind > 0 ? "forced bind" : "first depth-writing single-target bind after the opaque snapshot")})"
+            : "not taken last frame";
 
     public string OpaqueDepthDescription => !opaqueDepthEnabled
         ? "off"
@@ -261,6 +376,14 @@ internal sealed unsafe class RenderTargetTap : IDisposable
             drawInstancedHook = new NoireHook<DrawInstancedFn>((nint)vtable[SlotDrawInstanced], drawInstancedDetour, DeviceHookOptions("Draw3D.DrawInstanced"));
             rsSetViewportsDetour = RsSetViewportsDetour;
             rsSetViewportsHook = new NoireHook<RsSetViewportsFn>((nint)vtable[SlotRsSetViewports], rsSetViewportsDetour, DeviceHookOptions("Draw3D.RSSetViewports"));
+            clearRtvDetour = ClearRenderTargetViewDetour;
+            clearRtvHook = new NoireHook<ClearRenderTargetViewFn>((nint)vtable[SlotClearRenderTargetView], clearRtvDetour, DeviceHookOptions("Draw3D.ClearRenderTargetView"));
+            clearDsvDetour = ClearDepthStencilViewDetour;
+            clearDsvHook = new NoireHook<ClearDepthStencilViewFn>((nint)vtable[SlotClearDepthStencilView], clearDsvDetour, DeviceHookOptions("Draw3D.ClearDepthStencilView"));
+            copyResourceDetour = CopyResourceDetour;
+            copyResourceHook = new NoireHook<CopyResourceFn>((nint)vtable[SlotCopyResource], copyResourceDetour, DeviceHookOptions("Draw3D.CopyResource"));
+            copyRegionDetour = CopySubresourceRegionDetour;
+            copyRegionHook = new NoireHook<CopySubresourceRegionFn>((nint)vtable[SlotCopySubresourceRegion], copyRegionDetour, DeviceHookOptions("Draw3D.CopySubresourceRegion"));
         }
         catch (Exception ex)
         {
@@ -279,64 +402,110 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         RefreshOmHookState();
     }
 
-    public void ArmShadowProbe()
+    public bool ArmShadowProbe(Func<string> onSummary, Action<string?>? complete = null, CancellationToken cancellationToken = default)
     {
         if (omHook == null)
+            return false;
+
+        onShadowProbeSummary = onSummary;
+        shadowProbe ??= new ShadowProbe();
+        return shadowProbe.Arm(complete == null ? null : new Draw3DReportRequest(complete, cancellationToken));
+    }
+
+    public void CancelShadowProbe(string reason)
+    {
+        if (shadowProbe?.Cancel() != true)
             return;
 
-        shadowProbe ??= new ShadowProbe();
-        shadowProbe.Arm();
+        try
+        {
+            RefreshOmHookState();
+        }
+        catch (Exception ex)
+        {
+            NoireLogger.LogError(ex, "Draw3D: could not restore the hook state after the shadow probe.", "[Draw3D] ");
+        }
+
+        NoireLogger.LogInfo($"Draw3D shadow probe cancelled: {reason}.", "[Draw3D] ");
+    }
+
+    public bool TryArmBindReport(Action<string?> complete, CancellationToken cancellationToken)
+    {
+        lock (bindArmGate)
+        {
+            if (omHook == null || state != 0 || bindReport != null || cancellationToken.IsCancellationRequested)
+                return false;
+
+            bindReport = new Draw3DReportRequest(complete, cancellationToken);
+            ArmCaptureCore();
+            return true;
+        }
     }
 
     public void ArmCapture()
     {
-        if (omHook == null)
-            return;
+        lock (bindArmGate)
+        {
+            if (omHook != null && bindReport == null)
+                ArmCaptureCore();
+        }
+    }
 
+    private void ArmCaptureCore()
+    {
         bindCount = 0;
         multiBindCount = 0;
         warmupLeft = CaptureWarmupFrames;
-        state = 1;
         dumpFrom = -1;
         dumpCount = 0;
+        state = 1;
         RefreshOmHookState();
     }
 
     // Runs with a bind capture so the census and the rtlog share bind indices.
     public void ArmDepthCensus()
     {
-        if (omHook == null)
-            return;
+        lock (bindArmGate)
+        {
+            if (omHook == null || bindReport != null)
+                return;
 
-        ArmCapture();
-        census ??= new DepthWriteCensus();
-        censusPending = true;
+            ArmCaptureCore();
+            census ??= new DepthWriteCensus();
+            censusPending = true;
+        }
     }
 
     public void ArmFrameDump(int from, int count, string folder)
     {
-        if (omHook == null)
-            return;
+        lock (bindArmGate)
+        {
+            if (omHook == null || bindReport != null)
+                return;
 
-        ArmCapture();
-        dumpFrom = Math.Max(0, from);
-        dumpCount = Math.Clamp(count, 1, MaxFrameDumps);
-        dumpStride = 0;
-        dumpsWritten = 0;
-        dumpFolder = folder;
+            ArmCaptureCore();
+            dumpFrom = Math.Max(0, from);
+            dumpCount = Math.Clamp(count, 1, MaxFrameDumps);
+            dumpStride = 0;
+            dumpsWritten = 0;
+            dumpFolder = folder;
+        }
     }
 
     public int ArmFrameSweep(int count, string folder)
     {
-        if (omHook == null)
-            return 0;
+        lock (bindArmGate)
+        {
+            if (omHook == null || bindReport != null)
+                return 0;
 
-        ArmFrameDump(0, count, folder);
+            ArmFrameDump(0, count, folder);
 
-        const int AssumedFrameBinds = 128;
-        var length = lastFrameBindCount > 0 ? lastFrameBindCount : AssumedFrameBinds;
-        dumpStride = Math.Max(1, length / dumpCount);
-        return dumpStride;
+            const int AssumedFrameBinds = 128;
+            var length = lastFrameBindCount > 0 ? lastFrameBindCount : AssumedFrameBinds;
+            dumpStride = Math.Max(1, length / dumpCount);
+            return dumpStride;
+        }
     }
 
     // Runs before the game's new bind is applied, the only moment the previous target's contents are final.
@@ -380,30 +549,32 @@ internal sealed unsafe class RenderTargetTap : IDisposable
 
     public void OnPresent(nint backbufferTexture)
     {
-        RememberBackbuffer(backbufferTexture);
+        if (LightingCapture != null)
+            LightingCapture.FrameStamp++;
+
         Capture?.OnFrameBoundary();
-        shadowProbe?.OnFrameBoundary();
+        if (shadowProbe is { } probe)
+        {
+            var summary = probe.Armed
+                ? $"native shadow injection {(shadowInjectionEnabled ? "enabled" : "off")}; {onShadowProbeSummary?.Invoke() ?? "no caster queue"}"
+                : null;
+            var receivers = probe.Armed && LightingCapture is { } capture
+                ? capture.RecordsFor(afterFrameBoundary: true) : default;
+            if (probe.OnFrameBoundary(summary, receivers))
+                RefreshOmHookState();
+        }
+
         if (shadowInjectionEnabled)
             ShadowFrameBoundary?.Invoke();
 
-        if (candidatePresentBuffer != 0)
-            presentBuffer = candidatePresentBuffer;
-        candidatePresentBuffer = 0;
-        lastNonBackbufferRtv = 0;
-        presentBufferBindsLastFrame = presentBufferBinds;
-        presentBufferBinds = 0;
-        sawDepthBindLastFrame = sawDepthBindThisFrame;
-        sawDepthBindThisFrame = false;
-        injectedByLastFrame = injectedThisFrame ? injectedBy : InjectRule.None;
-        injectedAtBindLastFrame = injectedThisFrame ? injectedAtBind : 0;
-        injectedThisFrame = false;
-        injectedBy = InjectRule.None;
-        injectedAtBind = 0;
+        FinishPresentTargets(backbufferTexture);
         hasWorldCamera = false;
         mainDepthSeen = false;
 
+        lightingPrewarmChecked = false;
         gbufferPassArmed = false;
         gbufferDoneThisFrame = false;
+        gbufferEndDoneThisFrame = false;
         shadowBindActive = false;
         shadowBindSawDraw = false;
         frameSceneDepthTex = GameRenderSources.TryGetDepthTexture(out var sceneDepth) ? sceneDepth.Texture : 0;
@@ -412,9 +583,20 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         opaqueDepthAtBindLastFrame = opaqueDepthAtBind;
         opaqueDepthThisFrame = false;
         opaqueDepthAtBind = -1;
+        waterDepthLastFrame = waterDepthThisFrame;
+        waterDepthAtBindLastFrame = waterDepthAtBind;
+        waterDepthThisFrame = false;
+        waterDepthAtBind = -1;
         frameBindIndex = -1;
         boundMainDepth = false;
         boundTargets = 0;
+        boundBindWritesDepth = false;
+
+        if (bindReport?.Cancellation.IsCancellationRequested == true)
+        {
+            FinishBindReport();
+            RefreshOmHookState();
+        }
 
         switch (state)
         {
@@ -436,29 +618,49 @@ internal sealed unsafe class RenderTargetTap : IDisposable
 
                 break;
             case 2:
-                Flush();
-                if (census is { Active: true } finished)
-                    NoireLogger.LogInfo(finished.Finish(), "[Draw3D] ");
-                state = 0;
-                RefreshOmHookState();
+                string? report = null;
+                try
+                {
+                    report = Flush();
+                    if (census is { Active: true } finished)
+                        NoireLogger.LogInfo(finished.Finish(), "[Draw3D] ");
+                }
+                finally
+                {
+                    FinishBindReport(report);
+                    RefreshOmHookState();
+                }
+
                 break;
         }
     }
 
+    private bool NeedsNativeOmHook => InjectionEnabled || state == 2 || shadowInjectionEnabled || opaqueDepthEnabled || lightingCaptureEnabled;
+
+    private bool NeedsNativeDrawHooks => state == 2 || GBufferInjectionEnabled || shadowInjectionEnabled || lightingCaptureEnabled || (Capture?.WantsDrawSignal ?? false);
+
+    private bool IsGameWork(nint context) => !injecting && !SuppressSelf && context == gameContext;
+
     private void RefreshOmHookState()
     {
-        var wanted = InjectionEnabled || state == 2 || shadowInjectionEnabled || opaqueDepthEnabled;
+        var probingShadows = shadowProbe is { Armed: true };
+        var wanted = NeedsNativeOmHook || probingShadows || (!lightingPrewarmFaulted && OnLightingPrewarm != null);
         if (omHook != null && omHook.IsEnabled != wanted)
             omHook.SetEnabled(wanted);
 
-        rsSetViewportsHook?.SetEnabled(shadowInjectionEnabled);
+        rsSetViewportsHook?.SetEnabled(shadowInjectionEnabled || probingShadows);
+        clearRtvHook?.SetEnabled(lightingCaptureEnabled);
+        clearDsvHook?.SetEnabled(lightingCaptureEnabled);
+        copyResourceHook?.SetEnabled(lightingCaptureEnabled);
+        copyRegionHook?.SetEnabled(lightingCaptureEnabled);
 
-        Capture?.SetActive(InjectionEnabled);
+        // Route A draws its G-buffer with the camera this capture keeps.
+        Capture?.SetActive(InjectionEnabled || lightingCaptureEnabled);
         RefreshDrawHookState();
     }
 
     private void RefreshDrawHookState()
-        => SetDrawHooksEnabled(state == 2 || GBufferInjectionEnabled || shadowInjectionEnabled || (Capture?.WantsDrawSignal ?? false));
+        => SetDrawHooksEnabled(NeedsNativeDrawHooks || shadowProbe is { Armed: true });
 
     private void SetDrawHooksEnabled(bool enabled)
     {
@@ -479,8 +681,14 @@ internal sealed unsafe class RenderTargetTap : IDisposable
                 return;
         }
 
-        if (knownBackbufferCount < knownBackbuffers.Length)
-            knownBackbuffers[knownBackbufferCount++] = texture;
+        // A swapchain can be recreated without a resize notification.
+        if (knownBackbufferCount == knownBackbuffers.Length)
+        {
+            Array.Copy(knownBackbuffers, 1, knownBackbuffers, 0, knownBackbuffers.Length - 1);
+            knownBackbufferCount--;
+        }
+
+        knownBackbuffers[knownBackbufferCount++] = texture;
     }
 
     private bool IsBackbuffer(nint resource)
@@ -498,11 +706,48 @@ internal sealed unsafe class RenderTargetTap : IDisposable
 
     private void OmDetour(nint context, uint numViews, nint ppRtvs, nint pDsv)
     {
+        // Scene submissions can arrive after Present but before the next G-buffer bind.
+        if (!lightingCaptureEnabled && !lightingPrewarmChecked && !lightingPrewarmFaulted && OnLightingPrewarm is { } prewarm
+            && numViews >= GBufferMinTargets && pDsv != 0 && IsGameWork(context) && IsMainSceneDepth(pDsv))
+        {
+            lightingPrewarmChecked = true;
+            try
+            {
+                prewarm();
+            }
+            catch (Exception ex)
+            {
+                lightingPrewarmFaulted = true;
+                NoireLogger.LogError(ex, "Draw3D: game-light capture could not prewarm at the G-buffer bind.", "[Draw3D] ");
+            }
+        }
+
+        // Observation alone must not arm scene passes.
+        if (!NeedsNativeOmHook)
+        {
+            var probeOnly = shadowProbe is { Armed: true } observer && IsGameWork(context) ? observer : null;
+            if (probeOnly is { HasGroup: true })
+                RecordShadowGroup(probeOnly, context, "target change", injectionEligible: false);
+
+            omHook!.Original(context, numViews, ppRtvs, pDsv);
+            if (probeOnly != null)
+            {
+                var depth = numViews == 0 || ppRtvs == 0 || *(nint*)ppRtvs == 0 ? pDsv : 0;
+                ObserveShadowProbeTargets(probeOnly, depth);
+            }
+
+            return;
+        }
+
+        // Before anything is drawn into the new targets, ours included: lighting draws that read one keep it as read.
+        if (lightingCaptureEnabled && context == gameContext && LightingCapture is { } reading)
+            reading.OnGameTargets((ID3D11DeviceContext*)context, numViews, ppRtvs, pDsv);
+
         if (state == 2 && dumpFrom >= 0 && !injecting && !SuppressSelf && context == gameContext)
             DumpFinishedBind();
 
         // The shadow group's state stays bound until Original applies the new targets.
-        TryInjectShadowAtGroupEnd(context);
+        FinishShadowGroup(context, "target change");
 
         // The bound bind's draws are final until Original applies the new targets.
         if (!injecting && !SuppressSelf && context == gameContext && boundMainDepth)
@@ -519,30 +764,22 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         if (injecting || SuppressSelf || context != gameContext)
             return;
 
+        inGBufferBind = numViews >= GBufferMinTargets && pDsv != 0 && IsMainSceneDepth(pDsv);
+
         var rtv0 = ResolveRtv0Resource(numViews, ppRtvs);
 
         frameBindIndex++;
         boundMainDepth = (opaqueDepthEnabled || state == 2) && pDsv != 0 && IsMainSceneDepth(pDsv);
         boundTargets = numViews;
+        boundBindWritesDepth = false;
 
-        if (shadowProbe is { Armed: true } && rtv0 == 0 && pDsv != 0)
-            shadowProbe.OnDepthOnlyBind(pDsv, IsMainSceneDepth(pDsv));
+        if (shadowProbe is { Armed: true } probe)
+        {
+            var depth = rtv0 == 0 ? pDsv : 0;
+            ObserveShadowProbeTargets(probe, depth);
+        }
 
         shadowBindActive = shadowInjectionEnabled && rtv0 == 0 && pDsv != 0 && !IsMainSceneDepth(pDsv);
-
-        // The present-composition buffer is the RTV bound right before a swapchain backbuffer bind.
-        if (rtv0 != 0)
-        {
-            if (IsBackbuffer(rtv0))
-            {
-                if (lastNonBackbufferRtv != 0)
-                    candidatePresentBuffer = lastNonBackbufferRtv;
-            }
-            else
-            {
-                lastNonBackbufferRtv = rtv0;
-            }
-        }
 
         // First bind only. Transparency, water and post-fx re-bind scene depth with a newer camera.
         if (InjectionEnabled && !mainDepthSeen && pDsv != 0 && rtv0 != 0 && !IsBackbuffer(rtv0))
@@ -567,8 +804,59 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         if (GBufferInjectionEnabled && !gbufferDoneThisFrame && numViews >= GBufferMinTargets && pDsv != 0 && IsMainSceneDepth(pDsv))
             gbufferPassArmed = true;
 
+        if (lightingCaptureEnabled && LightingCapture != null && numViews >= GBufferMinTargets && pDsv != 0 && IsMainSceneDepth(pDsv))
+            LightingCapture.OnGBufferBind(numViews, ppRtvs, pDsv);
+
         if (state == 2 && bindCount < MaxBinds)
             Record(numViews, rtv0, pDsv, ppRtvs);
+
+        ObservePresentTarget(rtv0, pDsv);
+    }
+
+    // Swapchain recreation invalidates every borrowed resource identity and learned bind ordinal.
+    internal void ResetPresentTargets()
+    {
+        knownBackbufferCount = 0;
+        candidatePresentBuffer = 0;
+        FinishPresentTargets(0);
+    }
+
+    internal void FinishPresentTargets(nint backbufferTexture)
+    {
+        RememberBackbuffer(backbufferTexture);
+        // A bind ordinal and the UI snapshot only apply to the texture they came from.
+        var sameTarget = candidatePresentBuffer != 0 && candidatePresentBuffer == presentBuffer;
+        presentBuffer = candidatePresentBuffer;
+        candidatePresentBuffer = 0;
+        lastNonBackbufferRtv = 0;
+        presentBufferBindsLastFrame = sameTarget ? presentBufferBinds : 0;
+        presentBufferBinds = 0;
+        sawDepthBindLastFrame = sameTarget && sawDepthBindThisFrame;
+        sawDepthBindThisFrame = false;
+        injectedByLastFrame = sameTarget && attemptedThisFrame ? injectedBy : InjectRule.None;
+        injectedAtBindLastFrame = sameTarget && attemptedThisFrame ? injectedAtBind : 0;
+        acceptedLastFrame = sameTarget && acceptedThisFrame;
+        attemptedThisFrame = false;
+        acceptedThisFrame = false;
+        injectedBy = InjectRule.None;
+        injectedAtBind = 0;
+    }
+
+    internal void ObservePresentTarget(nint rtv0, nint pDsv)
+    {
+        // The present-composition buffer is the RTV bound right before a swapchain backbuffer bind.
+        if (rtv0 != 0)
+        {
+            if (IsBackbuffer(rtv0))
+            {
+                if (lastNonBackbufferRtv != 0)
+                    candidatePresentBuffer = lastNonBackbufferRtv;
+            }
+            else
+            {
+                lastNonBackbufferRtv = rtv0;
+            }
+        }
 
         if (InjectionEnabled && presentBuffer != 0 && rtv0 == presentBuffer && Injector != null)
         {
@@ -576,7 +864,7 @@ internal sealed unsafe class RenderTargetTap : IDisposable
 
             // The first depth-bearing present-buffer bind starts the world-space UI. Without one, the last bind is used.
             var rule = InjectRule.None;
-            if (!injectedThisFrame)
+            if (!attemptedThisFrame)
             {
                 if (InjectOrdinal > 0)
                 {
@@ -598,13 +886,14 @@ internal sealed unsafe class RenderTargetTap : IDisposable
 
             if (rule != InjectRule.None)
             {
-                injectedThisFrame = true;
+                // Do not retry a rejected callback on a later bind, after UI has already drawn.
+                attemptedThisFrame = true;
                 injectedBy = rule;
                 injectedAtBind = presentBufferBinds;
                 injecting = true;
                 try
                 {
-                    Injector(presentBuffer);
+                    acceptedThisFrame = Injector(presentBuffer);
                 }
                 catch (Exception ex)
                 {
@@ -620,6 +909,19 @@ internal sealed unsafe class RenderTargetTap : IDisposable
 
     private void OnMainDepthBindEnding()
     {
+        ownWork++;
+        try
+        {
+            OnMainDepthBindEndingCore();
+        }
+        finally
+        {
+            ownWork--;
+        }
+    }
+
+    private void OnMainDepthBindEndingCore()
+    {
         if (opaqueDepthEnabled && OpaqueDepthSnapshotter is { } snapshotter
             && (OpaqueDepthBind > 0 ? frameBindIndex == OpaqueDepthBind : boundTargets >= GBufferMinTargets))
         {
@@ -630,6 +932,38 @@ internal sealed unsafe class RenderTargetTap : IDisposable
                     opaqueDepthThisFrame = true;
                     opaqueDepthAtBind = frameBindIndex;
                     census?.MarkSnapshot(frameBindIndex);
+
+                    if (GBufferSnapshotter is { } gbufferSnapshotter)
+                    {
+                        try
+                        {
+                            gbufferSnapshotter(gameContext);
+                        }
+                        catch (Exception ex)
+                        {
+                            NoireLogger.LogError(ex, "Draw3D: copying the G-buffer threw - game-lit decals fall back to their own light.", "[Draw3D] ");
+                            GBufferSnapshotter = null;
+                        }
+                    }
+
+                    if (!gbufferEndDoneThisFrame && GBufferEndInjector is { } endInjector)
+                    {
+                        gbufferEndDoneThisFrame = true;
+                        injecting = true;
+                        try
+                        {
+                            endInjector(gameContext);
+                        }
+                        catch (Exception ex)
+                        {
+                            NoireLogger.LogError(ex, "Draw3D: drawing into the G-buffer as it ends threw - meshes drawn above everything and game-lit decals stop for this session.", "[Draw3D] ");
+                            GBufferEndInjector = null;
+                        }
+                        finally
+                        {
+                            injecting = false;
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -637,6 +971,24 @@ internal sealed unsafe class RenderTargetTap : IDisposable
                 NoireLogger.LogError(ex, "Draw3D: the opaque-depth snapshot threw - translucent surfaces occlude again.", "[Draw3D] ");
                 OpaqueDepthFaulted = true;
                 OpaqueDepthEnabled = false;
+            }
+        }
+        else if (opaqueDepthEnabled && opaqueDepthThisFrame && !waterDepthThisFrame && WaterDepthSnapshotter is { } waterSnapshotter
+            && (WaterDepthBind > 0 ? frameBindIndex == WaterDepthBind : boundTargets == 1 && boundBindWritesDepth))
+        {
+            try
+            {
+                if (waterSnapshotter(frameSceneDepthTex))
+                {
+                    waterDepthThisFrame = true;
+                    waterDepthAtBind = frameBindIndex;
+                    census?.MarkWaterSnapshot(frameBindIndex);
+                }
+            }
+            catch (Exception ex)
+            {
+                NoireLogger.LogError(ex, "Draw3D: the water-depth snapshot threw - what is drawn over water no longer occludes what is under it.", "[Draw3D] ");
+                WaterDepthSnapshotter = null;
             }
         }
 
@@ -650,10 +1002,21 @@ internal sealed unsafe class RenderTargetTap : IDisposable
     // The camera commit runs first. Injected geometry uses the committed camera.
     private void OnDraw(nint context)
     {
+        if (shadowProbe is { Armed: true } probe)
+        {
+            if (IsGameWork(context))
+                probe.OnGameDraw();
+            if (!NeedsNativeDrawHooks)
+                return;
+        }
+
         Capture?.OnGameDraw(context);
 
-        if (shadowProbe is { Armed: true } && !injecting && !SuppressSelf && context == gameContext)
-            shadowProbe.OnGameDraw((TerraFX.Interop.DirectX.ID3D11DeviceContext*)context);
+        // Looking for the water pass: the first single-target bind after the opaque snapshot whose draws write depth.
+        // Asked once per bind; the answer for a depth-stencil state is remembered, so the query is a lookup.
+        if (boundMainDepth && boundTargets == 1 && !boundBindWritesDepth && opaqueDepthThisFrame && !waterDepthThisFrame
+            && WaterDepthSnapshotter != null && WaterDepthBind == 0 && !injecting && !SuppressSelf && context == gameContext)
+            boundBindWritesDepth = BoundDepthStencilWrites((ID3D11DeviceContext*)context);
 
         if (shadowBindActive && !injecting && !SuppressSelf && context == gameContext)
             shadowBindSawDraw = true;
@@ -682,10 +1045,16 @@ internal sealed unsafe class RenderTargetTap : IDisposable
     }
 
     // An atlas shadow map renders each slice as its own viewport group with its own constants.
-    private void TryInjectShadowAtGroupEnd(nint context)
+    private void FinishShadowGroup(nint context, string boundary)
     {
-        if (!shadowBindActive || !shadowBindSawDraw || !shadowInjectionEnabled || injecting || SuppressSelf
-            || context != gameContext || ShadowInjector is not { } shadowInjector)
+        if (!IsGameWork(context))
+            return;
+
+        var eligible = shadowBindActive && shadowBindSawDraw && shadowInjectionEnabled && ShadowInjector != null;
+        if (shadowProbe is { HasGroup: true } probe)
+            RecordShadowGroup(probe, context, boundary, eligible);
+
+        if (!eligible || ShadowInjector is not { } shadowInjector)
             return;
 
         shadowBindSawDraw = false;
@@ -706,11 +1075,71 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         }
     }
 
+    private void ObserveShadowProbeTargets(ShadowProbe probe, nint depth)
+    {
+        var mainSceneDepth = IsMainSceneDepth(depth);
+        probe.OnTargetsBound(depth, mainSceneDepth);
+        if (depth == 0 || mainSceneDepth)
+            return;
+
+        try
+        {
+            probe.OnDepthTarget((ID3D11DepthStencilView*)depth);
+        }
+        catch (Exception ex)
+        {
+            probe.OnFault(ex);
+        }
+    }
+
+    private void RecordShadowGroup(ShadowProbe probe, nint context, string boundary, bool injectionEligible)
+    {
+        ownWork++;
+        try
+        {
+            probe.OnGroupEnd((ID3D11DeviceContext*)context, boundary, injectionEligible);
+        }
+        catch (Exception ex)
+        {
+            probe.OnFault(ex);
+        }
+        finally
+        {
+            ownWork--;
+        }
+    }
+
     private void RsSetViewportsDetour(nint context, uint numViewports, nint pViewports)
     {
-        TryInjectShadowAtGroupEnd(context);
+        FinishShadowGroup(context, "viewport change");
 
         rsSetViewportsHook!.Original(context, numViewports, pViewports);
+    }
+
+    private bool BoundDepthStencilWrites(ID3D11DeviceContext* context)
+    {
+        ID3D11DepthStencilState* state = null;
+        uint stencilRef;
+        context->OMGetDepthStencilState(&state, &stencilRef);
+        if (state == null)
+            return true; // the default state writes depth
+
+        try
+        {
+            if (depthStencilWrites.TryGetValue((nint)state, out var writes))
+                return writes;
+
+            D3D11_DEPTH_STENCIL_DESC desc;
+            state->GetDesc(&desc);
+            writes = desc.DepthEnable != 0 && desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK.D3D11_DEPTH_WRITE_MASK_ALL;
+            if (depthStencilWrites.Count < 256)
+                depthStencilWrites[(nint)state] = writes;
+            return writes;
+        }
+        finally
+        {
+            state->Release();
+        }
     }
 
     private void DrawIndexedDetour(nint context, uint indexCount, uint startIndex, int baseVertex)
@@ -718,8 +1147,20 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         if (Counting(context))
             drawCounter++;
         OnDraw(context);
+        var swapped = false;
+        var args = new GameDrawCapture.DrawArgs { Kind = GameDrawCapture.DrawKind.DrawIndexed, Count = indexCount, Start = startIndex, BaseVertex = baseVertex };
+        if (lightingCaptureEnabled)
+        {
+            CaptureLighting(context, in args);
+            LightsBeforeDraw(context);
+            swapped = AoBeforeDraw(context, in args);
+        }
 
         drawIndexedHook!.Original(context, indexCount, startIndex, baseVertex);
+        if (swapped)
+            AoMerge!.AfterDraw((ID3D11DeviceContext*)context);
+        if (inGBufferBind)
+            ObserveGBufferDraw(context, in args);
     }
 
     private void DrawDetour(nint context, uint vertexCount, uint startVertex)
@@ -727,8 +1168,20 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         if (Counting(context))
             drawCounter++;
         OnDraw(context);
+        var swapped = false;
+        var args = new GameDrawCapture.DrawArgs { Kind = GameDrawCapture.DrawKind.Draw, Count = vertexCount, Start = startVertex };
+        if (lightingCaptureEnabled)
+        {
+            CaptureLighting(context, in args);
+            LightsBeforeDraw(context);
+            swapped = AoBeforeDraw(context, in args);
+        }
 
         drawHook!.Original(context, vertexCount, startVertex);
+        if (swapped)
+            AoMerge!.AfterDraw((ID3D11DeviceContext*)context);
+        if (inGBufferBind)
+            ObserveGBufferDraw(context, in args);
     }
 
     private void DrawIndexedInstancedDetour(nint context, uint indexCountPerInstance, uint instanceCount, uint startIndex, int baseVertex, uint startInstance)
@@ -736,8 +1189,20 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         if (Counting(context))
             drawCounter++;
         OnDraw(context);
+        var swapped = false;
+        var args = new GameDrawCapture.DrawArgs { Kind = GameDrawCapture.DrawKind.DrawIndexedInstanced, Count = indexCountPerInstance, Instances = instanceCount, Start = startIndex, BaseVertex = baseVertex, StartInstance = startInstance };
+        if (lightingCaptureEnabled)
+        {
+            CaptureLighting(context, in args);
+            LightsBeforeDraw(context);
+            swapped = AoBeforeDraw(context, in args);
+        }
 
         drawIndexedInstancedHook!.Original(context, indexCountPerInstance, instanceCount, startIndex, baseVertex, startInstance);
+        if (swapped)
+            AoMerge!.AfterDraw((ID3D11DeviceContext*)context);
+        if (inGBufferBind)
+            ObserveGBufferDraw(context, in args);
     }
 
     private void DrawInstancedDetour(nint context, uint vertexCountPerInstance, uint instanceCount, uint startVertex, uint startInstance)
@@ -745,8 +1210,189 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         if (Counting(context))
             drawCounter++;
         OnDraw(context);
+        var swapped = false;
+        var args = new GameDrawCapture.DrawArgs { Kind = GameDrawCapture.DrawKind.DrawInstanced, Count = vertexCountPerInstance, Instances = instanceCount, Start = startVertex, StartInstance = startInstance };
+        if (lightingCaptureEnabled)
+        {
+            CaptureLighting(context, in args);
+            LightsBeforeDraw(context);
+            swapped = AoBeforeDraw(context, in args);
+        }
 
         drawInstancedHook!.Original(context, vertexCountPerInstance, instanceCount, startVertex, startInstance);
+        if (swapped)
+            AoMerge!.AfterDraw((ID3D11DeviceContext*)context);
+        if (inGBufferBind)
+            ObserveGBufferDraw(context, in args);
+    }
+
+    private void ObserveGBufferDraw(nint context, in GameDrawCapture.DrawArgs args)
+    {
+        if (!IsGameWork(context) || GBufferDrawObserver is not { } observer
+            || (shadowProbe is { Armed: true } && !NeedsNativeDrawHooks))
+            return;
+
+        injecting = true;
+        try
+        {
+            observer(context, in args);
+        }
+        catch (Exception ex)
+        {
+            NoireLogger.LogError(ex, "Draw3D: redrawing the game's geometry into a light's shadow threw - Draw3D lights stop shadowing the game for this session.", "[Draw3D] ");
+            GBufferDrawObserver = null;
+        }
+        finally
+        {
+            injecting = false;
+        }
+    }
+
+    private void LightsBeforeDraw(nint context)
+    {
+        if (injecting || SuppressSelf || context != gameContext || LightInjector is not { } lights || LightingCapture is not { IsLitCompositeDraw: true })
+            return;
+
+        injecting = true;
+        try
+        {
+            lights(context);
+        }
+        catch (Exception ex)
+        {
+            NoireLogger.LogError(ex, "Draw3D: drawing Draw3D's lights into the game's frame threw - they stop for this session.", "[Draw3D] ");
+            LightInjector = null;
+        }
+        finally
+        {
+            injecting = false;
+        }
+    }
+
+    // Our own draws inside run past every hook.
+    private bool AoBeforeDraw(nint context, in GameDrawCapture.DrawArgs args)
+    {
+        if (injecting || SuppressSelf || context != gameContext || AoMerge is not { } merge || LightingCapture is not { } capture)
+            return false;
+
+        injecting = true;
+        try
+        {
+            return merge.BeforeDraw((ID3D11DeviceContext*)context, in args, capture.OcclusionResource, capture.FrameStamp);
+        }
+        catch (Exception ex)
+        {
+            NoireLogger.LogError(ex, "Draw3D: handing the game's occlusion our objects threw - replayed objects lose the game's occlusion for this session.", "[Draw3D] ");
+            AoMerge = null;
+            return false;
+        }
+        finally
+        {
+            injecting = false;
+        }
+    }
+
+    private void CaptureLighting(nint context, in GameDrawCapture.DrawArgs args)
+    {
+        if (injecting || SuppressSelf || context != gameContext || LightingCapture is not { } capture)
+            return;
+
+        capture.OnDraw((ID3D11DeviceContext*)context, in args);
+    }
+
+    // The game copies textures between its lighting draws (its depth, its lit scene before the fog). The replay must
+    // copy ours at the same point.
+    private void CopyResourceDetour(nint context, nint destination, nint source)
+    {
+        if (lightingCaptureEnabled && context == gameContext && LightingCapture is { } reading)
+            reading.OnGameWrite((ID3D11DeviceContext*)context, destination, GameDrawCapture.GameWrite.Copy, source);
+
+        if (lightingCaptureEnabled && !injecting && !SuppressSelf && ownWork == 0 && context == gameContext && LightingCapture is { } capture)
+        {
+            try
+            {
+                capture.OnCopy(destination, source);
+            }
+            catch (Exception ex)
+            {
+                NoireLogger.LogError(ex, "Draw3D: recording a game copy failed.", "[Draw3D] ");
+            }
+        }
+
+        copyResourceHook!.Original(context, destination, source);
+    }
+
+    // A whole first subresource copied to the origin is the same copy as CopyResource.
+    private void CopySubresourceRegionDetour(nint context, nint destination, uint destinationSubresource, uint x, uint y, uint z, nint source, uint sourceSubresource, nint sourceBox)
+    {
+        if (lightingCaptureEnabled && context == gameContext && LightingCapture is { } reading)
+        {
+            var whole = destinationSubresource == 0 && sourceSubresource == 0 && x == 0 && y == 0 && z == 0 && sourceBox == 0;
+            reading.OnGameWrite((ID3D11DeviceContext*)context, destination, whole ? GameDrawCapture.GameWrite.Copy : GameDrawCapture.GameWrite.CopyRegion, source);
+        }
+
+        if (lightingCaptureEnabled && !injecting && !SuppressSelf && ownWork == 0 && context == gameContext && LightingCapture is { } capture
+            && destinationSubresource == 0 && sourceSubresource == 0 && x == 0 && y == 0 && z == 0 && sourceBox == 0)
+        {
+            try
+            {
+                capture.OnCopy(destination, source);
+            }
+            catch (Exception ex)
+            {
+                NoireLogger.LogError(ex, "Draw3D: recording a game copy failed.", "[Draw3D] ");
+            }
+        }
+
+        copyRegionHook!.Original(context, destination, destinationSubresource, x, y, z, source, sourceSubresource, sourceBox);
+    }
+
+    private void ClearRenderTargetViewDetour(nint context, nint rtv, nint color)
+    {
+        if (lightingCaptureEnabled && !injecting && !SuppressSelf && context == gameContext && rtv != 0 && LightingCapture is { } capture)
+        {
+            try
+            {
+                ID3D11Resource* resource = null;
+                ((ID3D11RenderTargetView*)rtv)->GetResource(&resource);
+                if (resource != null)
+                {
+                    capture.OnGameWrite((ID3D11DeviceContext*)context, (nint)resource, GameDrawCapture.GameWrite.ClearTarget);
+                    capture.OnClear((nint)resource, (float*)color);
+                    resource->Release();
+                }
+            }
+            catch (Exception ex)
+            {
+                NoireLogger.LogError(ex, "Draw3D: recording a game clear failed.", "[Draw3D] ");
+            }
+        }
+
+        clearRtvHook!.Original(context, rtv, color);
+    }
+
+    // Clearing a shadow map is a write to it.
+    private void ClearDepthStencilViewDetour(nint context, nint dsv, uint flags, float depth, byte stencil)
+    {
+        if (lightingCaptureEnabled && context == gameContext && dsv != 0 && LightingCapture is { } capture)
+        {
+            try
+            {
+                ID3D11Resource* resource = null;
+                ((ID3D11DepthStencilView*)dsv)->GetResource(&resource);
+                if (resource != null)
+                {
+                    capture.OnGameWrite((ID3D11DeviceContext*)context, (nint)resource, GameDrawCapture.GameWrite.ClearDepth);
+                    resource->Release();
+                }
+            }
+            catch (Exception ex)
+            {
+                NoireLogger.LogError(ex, "Draw3D: keeping a game texture before its clear failed.", "[Draw3D] ");
+            }
+        }
+
+        clearDsvHook!.Original(context, dsv, flags, depth, stencil);
     }
 
     private nint ResolveRtv0Resource(uint numViews, nint ppRtvs)
@@ -952,7 +1598,7 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         multiBindCount++;
     }
 
-    private void Flush()
+    private string? Flush()
     {
         lastFrameBindCount = bindCount;
 
@@ -962,6 +1608,7 @@ internal sealed unsafe class RenderTargetTap : IDisposable
             bbList.Append($"0x{knownBackbuffers[i]:X} ");
         sb.AppendLine($"Draw3D RT-bind sequence, one frame ({bindCount} binds, {drawCounter} draws; {knownBackbufferCount} backbuffers: {bbList}; present buffer 0x{presentBuffer:X})");
 
+        sb.AppendLine($"  pre-UI callback: {InjectionDescription}");
         var bbIdx = new StringBuilder();
         for (var i = 0; i < bindCount; i++)
         {
@@ -982,23 +1629,50 @@ internal sealed unsafe class RenderTargetTap : IDisposable
 
         AppendMultiTargets(sb);
 
+        if (bindReport != null)
+            return sb.ToString();
+
         NoireLogger.LogInfo(sb.ToString(), "[Draw3D] ");
         NoireLogger.PrintToChat($"Draw3D: captured {bindCount} binds / {drawCounter} draws this frame.");
+        return null;
+    }
+
+    private void FinishBindReport(string? text = null)
+    {
+        Draw3DReportRequest? request;
+        lock (bindArmGate)
+        {
+            request = bindReport;
+            bindReport = null;
+            state = 0;
+        }
+
+        request?.Finish(text);
     }
 
     public void Dispose()
     {
+        FinishBindReport();
         InjectionEnabled = false;
         Injector = null;
         ShadowInjector = null;
         ShadowFrameBoundary = null;
         Capture = null;
         OpaqueDepthSnapshotter = null;
+        WaterDepthSnapshotter = null;
+        GBufferEndInjector = null;
+        AoMerge = null;
+        LightInjector = null;
+        GBufferDrawObserver = null;
+        GBufferSnapshotter = null;
+        depthStencilWrites.Clear();
         opaqueDepthEnabled = false;
         census?.Dispose();
         census = null;
         shadowProbe?.Dispose();
         shadowProbe = null;
+        onShadowProbeSummary = null;
+        OnLightingPrewarm = null;
 
         omHook?.Dispose();
         drawIndexedHook?.Dispose();
@@ -1006,6 +1680,19 @@ internal sealed unsafe class RenderTargetTap : IDisposable
         drawIndexedInstancedHook?.Dispose();
         drawInstancedHook?.Dispose();
         rsSetViewportsHook?.Dispose();
+        clearRtvHook?.Dispose();
+        clearRtvHook = null;
+        clearDsvHook?.Dispose();
+        clearDsvHook = null;
+        clearDsvDetour = null;
+        copyResourceHook?.Dispose();
+        copyResourceHook = null;
+        copyResourceDetour = null;
+        copyRegionHook?.Dispose();
+        copyRegionHook = null;
+        copyRegionDetour = null;
+        clearRtvDetour = null;
+        LightingCapture = null;
         omHook = null;
         drawIndexedHook = null;
         drawHook = null;

@@ -49,6 +49,7 @@ public class NoireService
 
         dalamudPluginInterface.Create<NoireService>();
         PluginInstance = plugin;
+        IsDisposed = false;
 
         NoireWindowSystem = new WindowSystem($"NoireLib_WindowSystem_For_{dalamudPluginInterface.InternalName}");
 
@@ -73,7 +74,10 @@ public class NoireService
 
         PluginInstance = null;
         PluginInterface = null!;
+        IsDisposed = true;
     }
+
+    internal static bool IsDisposed { get; private set; }
 
 #pragma warning disable CS1591 // Missing XML comment for publicly visible type or member
 

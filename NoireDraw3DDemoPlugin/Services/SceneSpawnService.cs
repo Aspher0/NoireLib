@@ -3,10 +3,12 @@ using NoireDraw3DDemoPlugin.Helpers;
 using NoireDraw3DDemoPlugin.Models;
 using NoireLib;
 using NoireLib.Draw3D;
+using NoireLib.Draw3D.Assets;
 using NoireLib.Draw3D.Enums;
 using NoireLib.Draw3D.Interaction.Gizmo;
 using NoireLib.Draw3D.Materials;
 using NoireLib.Draw3D.Scene;
+using NoireLib.Draw3D.Text;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -21,7 +23,6 @@ internal sealed class SceneSpawnService : IDisposable
 
     private readonly List<DemoScene> scenes = new();
     private bool mainSceneAdded;
-    private int spawnCounter;
 
     public IReadOnlyList<DemoScene> Scenes => scenes;
 
@@ -45,9 +46,20 @@ internal sealed class SceneSpawnService : IDisposable
     public float DecalSize { get; set; } = 4f;
     public float DecalOutline { get; set; } = 0.08f;
 
+    public string TextValue { get; set; } = "Hello";
+    public WorldTextStyle TextStyle { get; set; } = new();
+    public float FlyDuration { get; set; } = 1.4f;
+    public Vector3 FlyVelocity { get; set; } = new(0f, 1.2f, 0f);
+    public Vector3 FlyGravity { get; set; }
+    public float FlyPop { get; set; } = 1.5f;
+
     public string ModelPath { get; set; } = string.Empty;
     public bool ModelVertexColors { get; set; }
     public bool ModelGenerateLods { get; set; }
+    public int ModelCopies { get; set; } = 1;
+
+    // One import per file and option set. Further loads draw the same meshes.
+    private readonly Dictionary<(Scene3D Scene, string Path, bool Colors, bool Lods), Model3D> loadedModels = new();
     public float WorldRadius { get; set; } = 20f;
     public bool WorldAnalytic { get; set; } = true;
 
@@ -91,7 +103,7 @@ internal sealed class SceneSpawnService : IDisposable
     public SceneNode SpawnPrimitive(DemoScene demo, Primitive kind)
     {
         var scene = demo.Scene;
-        var pos = NextSpawnPos();
+        var pos = SpawnPos();
         var mat = PrimLit ? Material.Lit(PrimColor) : Material.Unlit(PrimColor) with { Blend = BlendMode.Additive };
         var node = kind switch
         {
@@ -106,6 +118,18 @@ internal sealed class SceneSpawnService : IDisposable
             _ => scene.AddArrow(1.4f, mat, pos, "Arrow", keepCpuData: true),
         };
 
+        demo.Track(node.MakeSelectable());
+        demo.Selection.SetSingle(node);
+        return node;
+    }
+
+    // A light with a small marker that selects it and shows where it is. The marker stays out of every light and
+    // shadow, the game's and its own.
+    public SceneNode SpawnLight(DemoScene demo)
+    {
+        var light = new SceneLight { Color = new Vector3(1f, 0.85f, 0.6f), Intensity = 4f, Range = 6f };
+        var marker = Material.Unlit(new Vector4(1f, 0.9f, 0.6f, 1f)) with { LightingSource = LightingSource.Own, CastShadows = false };
+        var node = demo.Scene.AddSphere(0.08f, marker, SpawnPos() + new Vector3(0f, 1f, 0f), "Light", keepCpuData: true).SetLight(light);
         demo.Track(node.MakeSelectable());
         demo.Selection.SetSingle(node);
         return node;
@@ -133,6 +157,25 @@ internal sealed class SceneSpawnService : IDisposable
         return node;
     }
 
+    public SceneNode SpawnText(DemoScene demo)
+    {
+        var node = demo.Scene.AddText(TextValue.Replace("\\n", "\n"), DemoPlayerHelper.Position() + new Vector3(0f, 2.2f, 0f), TextStyle, "Text");
+        demo.Track(node.MakeSelectable());
+        demo.Selection.SetSingle(node);
+        return node;
+    }
+
+    // Not tracked: it removes itself at the end of its life.
+    public void SpawnFlyText(DemoScene demo)
+        => demo.Scene.SpawnFlyText(TextValue.Replace("\\n", "\n"), DemoPlayerHelper.Position() + new Vector3(0f, 1.8f, 0f), new FlyTextOptions
+        {
+            Style = TextStyle,
+            Duration = FlyDuration,
+            Velocity = FlyVelocity,
+            Gravity = FlyGravity,
+            PopScale = FlyPop,
+        });
+
     public void LoadModel(DemoScene demo)
     {
         var path = ModelPath.Trim().Trim('"');
@@ -143,9 +186,26 @@ internal sealed class SceneSpawnService : IDisposable
         }
 
         var scene = demo.Scene;
-        var at = DemoPlayerHelper.Position() + new Vector3(0f, 1f, 4f);
+        var at = SpawnPos();
+        var name = Path.GetFileNameWithoutExtension(path);
+        var copies = Math.Clamp(ModelCopies, 1, 1000);
+        var key = (scene, path, ModelVertexColors, ModelGenerateLods);
+
+        foreach (var stale in new List<(Scene3D Scene, string, bool, bool)>(loadedModels.Keys))
+        {
+            if (stale.Scene.IsDisposed)
+                loadedModels.Remove(stale);
+        }
+
+        if (loadedModels.TryGetValue(key, out var loaded) && !loaded.Root.IsDestroyed)
+        {
+            SpawnCopies(demo, loaded, at, name, copies, first: 0);
+            Status = $"Added {copies} more of '{Path.GetFileName(path)}', sharing the loaded meshes.";
+            return;
+        }
+
         Status = $"Loading '{Path.GetFileName(path)}'. It appears in front of you when ready (errors go to /xllog).";
-        scene.LoadModelAsync(path, at, Path.GetFileNameWithoutExtension(path), keepCpuData: true, importVertexColors: ModelVertexColors, generateLods: ModelGenerateLods)
+        scene.LoadModelAsync(path, at, name, keepCpuData: true, importVertexColors: ModelVertexColors, generateLods: ModelGenerateLods)
             .ContinueWith(task =>
             {
                 if (task.IsFaulted)
@@ -159,9 +219,30 @@ internal sealed class SceneSpawnService : IDisposable
                 if (scene.IsDisposed || !ReferenceEquals(demo.Scene, scene))
                     return;
 
-                demo.Track(task.Result.Root.MakeSelectable());
-                Status = $"Imported '{Path.GetFileName(path)}'.";
+                // The spawn bookkeeping belongs to the framework thread.
+                NoireService.Framework.RunOnFrameworkThread(() =>
+                {
+                    if (scene.IsDisposed)
+                        return;
+
+                    loadedModels[key] = task.Result;
+                    demo.Track(task.Result.Root.MakeSelectable());
+                    SpawnCopies(demo, task.Result, at, name, copies, first: 1);
+                    Status = $"Imported '{Path.GetFileName(path)}'{(copies > 1 ? $" and {copies - 1} copies" : string.Empty)}.";
+                });
             }, TaskScheduler.Default);
+    }
+
+    // A square grid from the first one, spaced by the model's own size.
+    private static void SpawnCopies(DemoScene demo, Model3D model, Vector3 at, string name, int copies, int first)
+    {
+        var spacing = model.Root.TryGetWorldBounds(out var bounds) ? MathF.Max(1f, bounds.Radius * 1.6f) : 4f;
+        var perRow = Math.Max(1, (int)MathF.Ceiling(MathF.Sqrt(copies)));
+        for (var i = first; i < copies; i++)
+        {
+            var offset = new Vector3(i % perRow * spacing, 0f, i / perRow * spacing);
+            demo.Track(model.Instantiate(demo.Scene, at + offset, $"{name} #{i + 1}").MakeSelectable());
+        }
     }
 
     // Framework thread only.
@@ -200,12 +281,8 @@ internal sealed class SceneSpawnService : IDisposable
         Status = "Projected a decal onto the real world surface (it drapes over slopes and furniture).";
     }
 
-    private Vector3 NextSpawnPos()
-    {
-        var p = DemoPlayerHelper.Position();
-        var i = spawnCounter++;
-        return p + new Vector3((i % 5) * 2f - 4f, 1f, 4f + i / 5 * 2f);
-    }
+    // On the player, a metre above the feet.
+    private static Vector3 SpawnPos() => DemoPlayerHelper.Position() + new Vector3(0f, 1f, 0f);
 
     public void Dispose()
     {

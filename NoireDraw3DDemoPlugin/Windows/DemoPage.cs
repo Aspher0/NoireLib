@@ -21,6 +21,8 @@ internal enum DemoPage
 
     Interaction,
 
+    Browser,
+
     Diagnostics,
 
 #if DEBUG
@@ -41,6 +43,7 @@ internal readonly record struct DemoPageInfo(DemoPage Page, string Group, string
         new DemoPageInfo(DemoPage.NativeUi, "Render", "Native UI", FontAwesomeIcon.LayerGroup),
         new DemoPageInfo(DemoPage.Lighting, "Render", "Lighting", FontAwesomeIcon.Lightbulb),
         new DemoPageInfo(DemoPage.Interaction, "Input", "Interaction", FontAwesomeIcon.MousePointer),
+        new DemoPageInfo(DemoPage.Browser, "Input", "Browser", FontAwesomeIcon.Globe),
         new DemoPageInfo(DemoPage.Diagnostics, "Tools", "Diagnostics", FontAwesomeIcon.Heartbeat),
 #if DEBUG
         new DemoPageInfo(DemoPage.Debug, "Tools", "Debug", FontAwesomeIcon.Bug),

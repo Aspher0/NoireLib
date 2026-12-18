@@ -169,6 +169,7 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
     private long statBudgetExhaustedFrames;
 
     private readonly MapPendingEntry[] mapPending = new MapPendingEntry[MaxMapPending];
+    private int mapPendingEnd; // Exclusive end. Holes can precede a remap of an existing resource.
 
     private readonly Family[] families = new Family[MaxFamilies];
     private int familyCount;
@@ -190,6 +191,9 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
     private bool unlockLogged;
 
     private Matrix4x4 committedVp;
+    private CameraUploadStamp committedUpload;
+    private CameraUploadStamp mainPassUpload;
+    private long mainPassPresent = -1;
     private long commitPresentIndex = -1;
     private bool haveCommit;
     private long presentIndex;
@@ -229,6 +233,7 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
     private int fullCaptureFramesRemaining;
 
     private readonly ConstantWriteLog writeLog = new();
+
     private bool probeArmed;
 
     public bool Installed => updateSubresourceHook != null;
@@ -361,13 +366,14 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
             ignoredCount = 0;
             ignoredCursor = 0;
         }
-        for (var i = 0; i < mapPending.Length; i++)
+        for (var i = 0; i < mapPendingEnd; i++)
         {
             if (mapPending[i].Resource != 0)
                 statMappingsDroppedAtPresent++;
         }
 
-        Array.Clear(mapPending);
+        Array.Clear(mapPending, 0, mapPendingEnd);
+        mapPendingEnd = 0;
     }
 
     public void ArmProbe(int frames)
@@ -447,6 +453,8 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
                 awaitingMainDraw = false;
                 invalidCommitStreak = 0;
                 statValidCommits++;
+                mainPassUpload = committedUpload;
+                mainPassPresent = presentIndex;
                 FinishCommitFrame(in refVp);
                 return;
             }
@@ -511,9 +519,15 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
         }
     }
 
+    public CameraUploadStamp CompletedMainPassUpload => mainPassPresent == presentIndex - 1 ? mainPassUpload : default;
+
     public bool TryGetCommitted(bool presentTimePath, out Matrix4x4 viewProj)
+        => TryGetCommitted(presentTimePath, out viewProj, out _);
+
+    public bool TryGetCommitted(bool presentTimePath, out Matrix4x4 viewProj, out CameraUploadStamp upload)
     {
         viewProj = default;
+        upload = default;
         if (!presentTimePath && lockedOn)
             CommitNewestUpload();
 
@@ -521,6 +535,7 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
             return false;
 
         viewProj = committedVp;
+        upload = committedUpload;
         if (presentTimePath)
             statConsumedPresent++;
         else
@@ -617,6 +632,7 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
                         return;
                 }
 
+                // Without a box the source is the whole buffer.
                 if (lockedOn ? WidthOf(dstResource) == lockedByteWidth : FindOrLearn(dstResource) >= 0)
                     CapturePayload(dstResource, srcData, offset, length, mechanism: 1);
             }
@@ -659,7 +675,7 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
     private void RememberMapping(nint resource, nint data)
     {
         var free = -1;
-        for (var i = 0; i < mapPending.Length; i++)
+        for (var i = 0; i < mapPendingEnd; i++)
         {
             if (mapPending[i].Resource == resource)
             {
@@ -671,6 +687,9 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
             if (free < 0 && mapPending[i].Resource == 0)
                 free = i;
         }
+
+        if (free < 0 && mapPendingEnd < mapPending.Length)
+            free = mapPendingEnd;
 
         if (free < 0)
         {
@@ -686,16 +705,25 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
         mapPending[free].Resource = resource;
         mapPending[free].Data = data;
         mapPending[free].Stamp = ++mapStamp;
+        if (free == mapPendingEnd)
+            mapPendingEnd = free + 1;
     }
 
     private nint TakeMapping(nint resource)
     {
-        for (var i = 0; i < mapPending.Length; i++)
+        for (var i = 0; i < mapPendingEnd; i++)
         {
             if (mapPending[i].Resource == resource)
             {
                 var data = mapPending[i].Data;
                 mapPending[i] = default;
+                if (i + 1 == mapPendingEnd)
+                {
+                    while (i > 0 && mapPending[i - 1].Resource == 0)
+                        i--;
+                    mapPendingEnd = i;
+                }
+
                 return data;
             }
         }
@@ -1500,9 +1528,7 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
         if (bestSeq != lastCommittedSeq || commitPresentIndex != presentIndex)
             statLateCommits += bestSeq > lastCommittedSeq ? 1 : 0;
 
-        committedVp = pendingRing[bestIdx].Vp;
-        commitPresentIndex = presentIndex;
-        haveCommit = true;
+        CommitMatrix(in pendingRing[bestIdx]);
         lastCommittedSeq = Math.Max(lastCommittedSeq, bestSeq);
         reuseStreak = 0;
         invalidCommitStreak = 0;
@@ -1558,11 +1584,17 @@ internal sealed unsafe class CameraConstantCapture : IDisposable
         }
 
         reuseStreak = 0;
-        committedVp = pendingRing[bestIdx].Vp;
-        commitPresentIndex = presentIndex;
-        haveCommit = true;
+        CommitMatrix(in pendingRing[bestIdx]);
         lastCommittedSeq = bestSeq;
         return true;
+    }
+
+    private void CommitMatrix(in PendingMatrix entry)
+    {
+        committedVp = entry.Vp;
+        committedUpload = new CameraUploadStamp(statLocks, entry.Seq, entry.Present);
+        commitPresentIndex = presentIndex;
+        haveCommit = true;
     }
 
     // Skips the Z column and removes TAA jitter from both sides. The drawn camera is jittered and the struct is not.

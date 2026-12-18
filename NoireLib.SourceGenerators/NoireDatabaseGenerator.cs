@@ -12,6 +12,10 @@ namespace NoireLib.SourceGenerators;
 [Generator]
 public sealed class NoireDatabaseGenerator : IIncrementalGenerator
 {
+    // Keeps a declared string? as string?: the generated half of a partial property must match the declared one.
+    private static readonly SymbolDisplayFormat TypeFormat = SymbolDisplayFormat.FullyQualifiedFormat
+        .AddMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
+
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
         var classDeclarations = context.SyntaxProvider
@@ -61,8 +65,13 @@ public sealed class NoireDatabaseGenerator : IIncrementalGenerator
                 continue;
 
             var columnName = GetColumnName(columnAttribute, propertySymbol.Name);
-            var typeName = propertySymbol.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-            properties.Add(new PropertyInfo(propertySymbol.Name, typeName, columnName, propertySymbol.DeclaredAccessibility, propertySymbol.IsStatic));
+            var typeName = propertySymbol.Type.ToDisplayString(TypeFormat);
+
+            // A NULL or unset column reads empty rather than breaking the declared non-nullable string; oblivious and string? read null.
+            var readsEmpty = propertySymbol.Type.SpecialType == SpecialType.System_String
+                && propertySymbol.Type.NullableAnnotation == NullableAnnotation.NotAnnotated;
+
+            properties.Add(new PropertyInfo(propertySymbol.Name, typeName, columnName, propertySymbol.DeclaredAccessibility, propertySymbol.IsStatic, readsEmpty));
         }
 
         if (properties.Count == 0)
@@ -138,7 +147,9 @@ public sealed class NoireDatabaseGenerator : IIncrementalGenerator
         {
             sb.AppendLine($"{BuildPropertyDeclaration(property)}");
             sb.AppendLine("{");
-            sb.AppendLine($"get => GetColumn<{property.TypeName}>(\"{property.ColumnName}\");");
+            sb.AppendLine(property.ReadsEmpty
+                ? $"get => GetColumn<{property.TypeName}>(\"{property.ColumnName}\") ?? string.Empty;"
+                : $"get => GetColumn<{property.TypeName}>(\"{property.ColumnName}\");");
             sb.AppendLine($"set => SetColumn(\"{property.ColumnName}\", value);");
             sb.AppendLine("}");
             sb.AppendLine();
@@ -231,14 +242,16 @@ public sealed class NoireDatabaseGenerator : IIncrementalGenerator
         public string ColumnName { get; }
         public Accessibility Accessibility { get; }
         public bool IsStatic { get; }
+        public bool ReadsEmpty { get; }
 
-        public PropertyInfo(string name, string typeName, string columnName, Accessibility accessibility, bool isStatic)
+        public PropertyInfo(string name, string typeName, string columnName, Accessibility accessibility, bool isStatic, bool readsEmpty)
         {
             Name = name;
             TypeName = typeName;
             ColumnName = columnName;
             Accessibility = accessibility;
             IsStatic = isStatic;
+            ReadsEmpty = readsEmpty;
         }
     }
 }

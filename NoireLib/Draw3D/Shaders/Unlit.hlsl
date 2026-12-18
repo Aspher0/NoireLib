@@ -1,4 +1,4 @@
-// Unlit shader. Variants: UNLIT_TEXTURED, UNLIT_INSTANCED, OPAQUE_DOMAIN.
+// Unlit shader. Variants: UNLIT_TEXTURED, UNLIT_INSTANCED, OPAQUE_DOMAIN, GAME_LIT (lit by the game's own lights).
 #include "Common.hlsli"
 
 struct VsIn
@@ -46,13 +46,28 @@ float4 ps(PsIn i) : SV_Target
 #ifdef UNLIT_TEXTURED
     c *= BaseTex.Sample(BaseSamp, i.uv);
 #endif
-    float vis = DepthVisibility(DisplayUv(i.svPos), i.clipZW.y, Params1.x);
+    // Params0: x = dash length, y = gap length, z = phase, w = phase speed, along uv.x in world units. x = 0 is solid.
+    if (Params0.x > 0.0)
+    {
+        float period = Params0.x + max(Params0.y, 0.0);
+        float along = fmod(i.uv.x + Params0.z + (Params0.w * EyePosTime.w), period);
+        if (along < 0.0)
+            along += period;
+        if (along > Params0.x)
+            discard;
+    }
+
+#ifdef GAME_LIT
+    c.rgb = GameLitAt(i.svPos) + OverbrightPart(c.rgb);
+#endif
+
 #ifdef OPAQUE_DOMAIN
-    // The Opaque bucket is unblended. DepthFade has no effect here.
-    if (vis < 0.5) discard;
-    return float4(c.rgb, 1.0);
+    // The Opaque bucket is unblended. Its alpha is how much of the layer covers the game there.
+    float vis = LayerVisibility(DisplayUv(i.svPos), i.clipZW.y, 0.0, true);
+    if (vis <= 0.0) discard;
+    return float4(c.rgb * vis, vis);
 #else
-    c.a *= vis;
+    c.a *= LayerVisibility(DisplayUv(i.svPos), i.clipZW.y, Params1.x, false);
     return float4(c.rgb * c.a, c.a);                     // premultiplied
 #endif
 }

@@ -168,6 +168,18 @@ public sealed class NoireRemoteOptions
     private TimeSpan headerReadTimeoutField = TimeSpan.FromSeconds(5);
 
     /// <summary>
+    /// Gets or sets how long a connection may wait for its next request once an answer went out, so a caller sends many on
+    /// one connection. Zero closes every connection after its answer. Defaults to fifteen seconds.
+    /// </summary>
+    public TimeSpan KeepAliveTimeout
+    {
+        get => keepAliveTimeoutField;
+        set => Set(ref keepAliveTimeoutField, value);
+    }
+
+    private TimeSpan keepAliveTimeoutField = TimeSpan.FromSeconds(15);
+
+    /// <summary>
     /// Gets or sets how long a finished job is kept before a poll gets a not found. Defaults to five minutes.
     /// </summary>
     public TimeSpan JobRetention
@@ -832,6 +844,7 @@ public sealed class NoireRemoteOptions
             DefaultCallTimeout = source.DefaultCallTimeout;
             MaxCallTimeout = source.MaxCallTimeout;
             HeaderReadTimeout = source.HeaderReadTimeout;
+            KeepAliveTimeout = source.KeepAliveTimeout;
             JobRetention = source.JobRetention;
             RemoteClockSkew = source.RemoteClockSkew;
             RemoteNonceRetention = source.RemoteNonceRetention;

@@ -13,7 +13,7 @@ namespace NoireLib.Draw3D.Assets;
 
 /// <summary>
 /// Imports glTF 2.0 files on the thread pool into a <see cref="Model3D"/>, one mesh per primitive.<br/>
-/// PBR inputs use <see cref="GltfPbrPipeline"/>. Emissive textures, separate occlusion maps, texture transforms, specular-glossiness, skins, animations, cameras and lights are dropped and logged.
+/// PBR inputs use <see cref="GltfPbrPipeline"/>. The base color texture transform is baked into the vertices. Emissive textures, separate occlusion maps, specular-glossiness, skins, animations, cameras and lights are dropped and logged.
 /// </summary>
 public static class GltfLoader
 {
@@ -65,7 +65,7 @@ public static class GltfLoader
         var dropped = new HashSet<string>();
         var stats = new ImportStats();
 
-        var modelRoot = new SceneNode(null, sourceName);
+        var modelRoot = new SceneNode(null, sourceName) { CullAsGroup = true };
 
         var scene = root.DefaultScene;
         if (scene != null)
@@ -161,6 +161,7 @@ public static class GltfLoader
 
         var normals = primitive.GetVertexAccessor("NORMAL")?.AsVector3Array();
         var uvs = primitive.GetVertexAccessor("TEXCOORD_0")?.AsVector2Array();
+        var uvTransform = BaseColorTransform(primitive.Material);
         var tangents = primitive.GetVertexAccessor("TANGENT")?.AsVector4Array();
         var colors = primitive.GetVertexAccessor("COLOR_0") != null ? primitive.GetVertexAccessor("COLOR_0").AsColorArray() : null;
         if (colors != null)
@@ -178,7 +179,7 @@ public static class GltfLoader
             vertices[i] = new Vertex3D(
                 new Vector3(p.X, p.Y, p.Z),
                 new Vector3(n.X, n.Y, n.Z),
-                uvs != null && i < uvs.Count ? uvs[i] : Vector2.Zero,
+                uvs != null && i < uvs.Count ? (uvTransform is { } t ? Vector2.Transform(uvs[i], t) : uvs[i]) : Vector2.Zero,
                 colors != null && i < colors.Count ? colors[i] : new Vector4(1f, 1f, 1f, 1f),
                 tangents != null && i < tangents.Count ? tangents[i] : default);
         }
@@ -197,38 +198,69 @@ public static class GltfLoader
 
         NoireDraw3D.Diagnostics.ImportFlips.Apply(vertices, triangles);
 
+        // The same triangles in an order the GPU shades fewer vertices for. A blended surface keeps its
+        // order, which is the order its triangles blend in.
+        var indices = triangles.ToArray();
+        var blended = primitive.Material?.Alpha == AlphaMode.BLEND;
+        if (!blended)
+        {
+            MeshOptimizer.OptimizeVertexCache(indices, vertices.Length);
+            vertices = MeshOptimizer.OptimizeVertexFetch(vertices, indices);
+        }
+
         Mesh mesh;
         if (vertices.Length <= ushort.MaxValue)
         {
-            var indices16 = new ushort[triangles.Count];
-            for (var i = 0; i < triangles.Count; i++)
-                indices16[i] = (ushort)triangles[i];
+            var indices16 = new ushort[indices.Length];
+            for (var i = 0; i < indices.Length; i++)
+                indices16[i] = (ushort)indices[i];
             mesh = new Mesh(vertices, indices16, keepCpuData, primitive.LogicalParent?.Name);
         }
         else
         {
-            mesh = new Mesh(vertices, triangles.ToArray(), keepCpuData, primitive.LogicalParent?.Name);
+            mesh = new Mesh(vertices, indices, keepCpuData, primitive.LogicalParent?.Name);
         }
 
         meshes.Add(mesh);
         stats.Primitives++;
         if (generateLods)
-            GenerateLods(mesh, vertices, triangles, stats);
+            GenerateLods(mesh, vertices, indices, !blended, stats);
 
         var material = BuildMaterial(primitive.Material, textures, textureCache, dropped, stats);
         var renderNode = node.CreateChild($"{primitive.LogicalParent?.Name}#prim");
         renderNode.SetMesh(mesh, material);
     }
 
-    // A failed decimation leaves the primitive at full detail.
-    private static void GenerateLods(Mesh mesh, Vertex3D[] vertices, List<uint> triangles, ImportStats stats)
+    // KHR_texture_transform of the base color texture, baked into the vertices: the shaders take no UV transform.
+    private static Matrix3x2? BaseColorTransform(SharpGLTF.Schema2.Material? material)
     {
-        if (triangles.Count / 3 < LodMinTriangles)
+        var channel = material?.FindChannel("BaseColor") ?? material?.FindChannel("Diffuse");
+        if (channel?.TextureTransform is not { } transform)
+            return null;
+
+        return Matrix3x2.CreateScale(transform.Scale)
+               * Matrix3x2.CreateRotation(-transform.Rotation)
+               * Matrix3x2.CreateTranslation(transform.Offset);
+    }
+
+    // Shaders outside the PBR pipeline take their color as displayed, and glTF factors are linear.
+    private static Vector4 LinearToDisplay(Vector4 color)
+    {
+        static float Encode(float c)
+            => c <= 0.0031308f ? c * 12.92f : (1.055f * MathF.Pow(MathF.Max(c, 0f), 1f / 2.4f)) - 0.055f;
+
+        return new Vector4(Encode(color.X), Encode(color.Y), Encode(color.Z), color.W);
+    }
+
+    // A failed decimation leaves the primitive at full detail.
+    private static void GenerateLods(Mesh mesh, Vertex3D[] vertices, uint[] indices, bool reorder, ImportStats stats)
+    {
+        if (indices.Length / 3 < LodMinTriangles)
             return;
 
         try
         {
-            var lods = MeshSimplifier.BuildLods(vertices, triangles.ToArray(), LodTargetRatios, mesh.Name);
+            var lods = MeshSimplifier.BuildLods(vertices, indices, LodTargetRatios, mesh.Name, reorder);
             if (lods.Length > 0)
             {
                 mesh.SetLods(lods);
@@ -272,8 +304,6 @@ public static class GltfLoader
             if (baseColor.HasValue)
             {
                 color = baseColor.Value.Color;
-                if (baseColor.Value.TextureTransform != null)
-                    dropped.Add("texture transforms");
                 if (baseColor.Value.Texture != null)
                 {
                     texture = ResolveTexture(baseColor.Value.Texture, textures, textureCache);
@@ -359,6 +389,7 @@ public static class GltfLoader
                 default:
                     blend = BlendMode.Opaque;
                     alphaControl = 0f;
+                    color.W = 1f; // the spec ignores alpha here
                     break;
             }
 
@@ -373,7 +404,7 @@ public static class GltfLoader
                 {
                     Domain = MaterialDomain.Unlit,
                     Blend = blend,
-                    Color = color,
+                    Color = LinearToDisplay(color),
                     Texture = texture,
                     Cull = cull,
                 };
@@ -409,7 +440,7 @@ public static class GltfLoader
         {
             Domain = MaterialDomain.Lit,
             Blend = blend,
-            Color = color,
+            Color = LinearToDisplay(color),
             Texture = texture,
             Cull = cull,
         };
@@ -458,7 +489,7 @@ public static class GltfLoader
             {
                 // Thread pool. Blocking is fine.
                 using var wrap = NoireService.TextureProvider.CreateFromImageAsync(content.Value.Content.ToArray()).GetAwaiter().GetResult();
-                result = TextureLoader.FromWrap(wrap);
+                result = TextureLoader.FromWrapAsync(wrap).GetAwaiter().GetResult();
                 if (result != null)
                     textures.Add(result);
             }

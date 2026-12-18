@@ -17,6 +17,18 @@ internal sealed class SpawnedModel
 
     public required string Path { get; init; }
 
+    // What the object list calls it: the item's name, or the file's.
+    public required string Label { get; init; }
+
+    public required GameAssetLook Look { get; set; }
+
+    // The look and pipeline state the materials were last built for.
+    public GameAssetLook? AppliedLook { get; set; }
+
+    public bool AppliedPipelineReady { get; set; }
+
+    public bool Joined { get; private set; } = true;
+
     public required int Slot { get; init; }
 
     // The sgb's default stain, 0 when it states none.
@@ -30,13 +42,19 @@ internal sealed class SpawnedModel
     // Position and gizmo moves target this node.
     public SceneNode? Root { get; set; }
 
-    // Joined: every part selects Root. Otherwise each part selects itself.
+    // Joined: the meshes answer as Root, its Interactable and hover included. Otherwise each mesh answers for itself.
     public void SetJoined(bool joined)
     {
+        Joined = joined;
         foreach (var node in Nodes)
         {
-            if (!node.IsDestroyed)
-                node.SelectionProxy = joined ? Root : null;
+            if (node.IsDestroyed)
+                continue;
+
+            if (joined)
+                node.Interactable = false;
+            else
+                node.MakeSelectable();
         }
     }
 

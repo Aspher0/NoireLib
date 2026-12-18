@@ -10,6 +10,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace NoireLib.HotkeyManager;
@@ -35,7 +36,12 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
     // Beyond this the oldest triggers are dropped: a frozen frame loop cannot grow the queue.
     internal const int MaxPendingTriggers = 256;
 
-    private readonly ConcurrentQueue<HotkeyEntry> pendingTriggers = new();
+    private readonly ConcurrentQueue<PendingTrigger> pendingTriggers = new();
+    private readonly object captureLock = new();
+    private long captureEpoch;
+    private volatile bool captureReleasePending;
+    private HotkeyImGuiInput imGuiInput = new(0, false);
+    private readonly ConditionalWeakTable<HotkeyEntry, HotkeyButtonText> buttonText = new();
     private readonly object timerLock = new();
     private int pendingTriggerCount;
     private Timer? updateTimer;
@@ -55,11 +61,18 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
     private string? lastBindingChangedId;
 
     // Formatted by the detection tick, which owns the key buffers, and read once on the framework thread.
-    private volatile string listeningKeyboardText = string.Empty;
+    private volatile string listeningText = string.Empty;
+    private HotkeyBinding listeningPreview;
+    private int listeningPreviewRevision;
 
     private int? lastPressedKey;
     private GamepadButtons? lastPressedGamepadButton;
     private volatile int postListeningBlockKeyCode;
+
+    private readonly record struct PendingTrigger(HotkeyEntry Entry, long CaptureEpoch, long ImGuiEpoch);
+    internal sealed record HotkeyImGuiInput(long Epoch, bool Active);
+    internal long CaptureEpoch => Volatile.Read(ref captureEpoch);
+    internal HotkeyImGuiInput ImGuiInput => Volatile.Read(ref imGuiInput);
 
     internal sealed record ListeningSession(
         string HotkeyId,
@@ -117,6 +130,8 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
 
         StartUpdateTimer();
         NoireService.Framework.Update += OnFrameworkUpdate;
+        NoireService.PluginInterface.UiBuilder.Draw += OnUiDraw;
+        NoireService.PluginInterface.UiBuilder.HideUi += OnUiHidden;
 
         if (EnableLogging)
             NoireLogger.LogInfo(this, "Hotkey Manager activated.");
@@ -127,13 +142,41 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
     {
         // An activation made before NoireLib was initialized attached nothing.
         if (NoireService.IsInitialized())
+        {
             NoireService.Framework.Update -= OnFrameworkUpdate;
+            NoireService.PluginInterface.UiBuilder.Draw -= OnUiDraw;
+            NoireService.PluginInterface.UiBuilder.HideUi -= OnUiHidden;
+        }
 
         StopUpdateTimer();
         ResetInputState();
+        captureReleasePending = false;
+        ObserveImGuiTextInput(false);
 
         if (EnableLogging)
             NoireLogger.LogInfo(this, "Hotkey Manager deactivated.");
+    }
+
+    private void OnUiDraw() => ObserveImGuiTextInput(ImGui.GetIO().WantTextInput);
+
+    private void OnUiHidden()
+    {
+        ObserveImGuiTextInput(false);
+        StopListening();
+    }
+
+    internal void ObserveImGuiTextInput(bool active)
+    {
+        for (;;)
+        {
+            var previous = ImGuiInput;
+            if (previous.Active == active)
+                return;
+
+            var next = new HotkeyImGuiInput(previous.Epoch + (active ? 1 : 0), active);
+            if (ReferenceEquals(Interlocked.CompareExchange(ref imGuiInput, next, previous), previous))
+                return;
+        }
     }
 
     private void OnFrameworkUpdate(IFramework framework)
@@ -221,6 +264,8 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
 
             // Cleared for an entry registered again after a removal.
             hotkeyDefinition.Unregistered = false;
+            hotkeyDefinition.ImGuiBlockedWhileDown = false;
+            hotkeyDefinition.ImGuiFocusEpoch = ImGuiInput.Epoch;
 
             // Set last: option setters route changes back here only once the entry is registered.
             hotkeyDefinition.Owner = this;
@@ -371,10 +416,14 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
             return false;
 
         // Cleared first: the UI never shows the previous session's keys against this one.
-        listeningKeyboardText = string.Empty;
+        listeningText = string.Empty;
 
-        // One write: a reader sees this id with the mode and state it started with.
-        Volatile.Write(ref listeningSession, new ListeningSession(id, mode, null, false));
+        lock (captureLock)
+        {
+            captureReleasePending = true;
+            Interlocked.Increment(ref captureEpoch);
+            Volatile.Write(ref listeningSession, new ListeningSession(id, mode, null, false));
+        }
 
         PostToFrameworkThread(() => PublishEvent(new HotkeyListeningStartedEvent(id, mode)));
         return true;
@@ -419,20 +468,14 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
             return false;
         }
 
-        var bindingText = KeybindsHelper.FormatBinding(entry.Binding);
-        var showOnlyBinding = label == string.Empty;
-        var buttonLabel = showOnlyBinding ? string.Empty : (label ?? entry.DisplayName);
+        var buttonLabel = label ?? entry.DisplayName;
         var isListening = IsListeningFor(id);
-
-        var displayText = isListening
-            ? GetListeningDisplayText(mode, buttonLabel, showOnlyBinding)
-            : (showOnlyBinding ? bindingText : $"{buttonLabel}: {bindingText}");
-
-        var buttonId = $"##NoireHotkey_{id}";
-        var buttonText = $"{displayText}{buttonId}";
+        var preview = isListening ? listeningText : null;
+        var text = buttonText.GetValue(entry, static _ => new HotkeyButtonText());
+        text.Update(entry, buttonLabel, isListening, mode, preview);
         var buttonSize = size ?? Vector2.Zero;
 
-        if (ImGui.Button(buttonText, buttonSize))
+        if (ImGui.Button(text.Label, buttonSize))
             StartListening(id, mode);
 
         if (isListening && ImGui.IsItemClicked(ImGuiMouseButton.Right))
@@ -445,12 +488,12 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
             ClearHotkeyBinding(id);
 
         if (allowClear && showClearTooltip && ImGui.IsItemHovered())
-            ImGui.SetTooltip("Right click to unbind");
+            ImGui.SetTooltip(text.Tooltip);
 
         if (isListening)
         {
             ImGui.SameLine();
-            ImGui.TextDisabled("Press Esc to cancel");
+            ImGui.TextDisabled("Press Esc to cancel"u8);
         }
 
         return TryConsumeBindingChanged(id);
@@ -575,20 +618,86 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
         if (validKeyCodes.Count == 0)
             RefreshValidKeys();
 
+        var epoch = CaptureEpoch;
         UpdateKeyStates();
 
         // Read once: a consumer may replace the session mid-tick.
         var session = CurrentListeningSession;
         if (session != null)
         {
-            // Formatted here, while this tick owns the key buffers.
-            listeningKeyboardText = KeybindsHelper.FormatListeningKeyboardInput(rawKeyboardState, currentKeysDown);
+            UpdateListeningPreview(session.Mode);
 
             ProcessListening(session);
             return;
         }
 
-        ProcessHotkeys();
+        if (captureReleasePending)
+        {
+            ObserveCaptureRelease(epoch, AnyHotkeyPhysicallyDown());
+            return;
+        }
+
+        ProcessHotkeys(epoch);
+    }
+
+    internal void ObserveCaptureRelease(long epoch, bool keysHeld)
+    {
+        lock (captureLock)
+        {
+            if (CurrentListeningSession != null || epoch != CaptureEpoch || !captureReleasePending || keysHeld)
+                return;
+
+            // Consume the release sample before evaluating any activation mode.
+            foreach (var entry in entriesSnapshot)
+                ResetEntryState(entry);
+
+            captureReleasePending = false;
+        }
+    }
+
+    private bool AnyHotkeyPhysicallyDown()
+    {
+        foreach (var entry in entriesSnapshot)
+        {
+            if (entry.Enabled && IsPhysicallyDown(entry.Binding))
+                return true;
+        }
+
+        return false;
+    }
+
+    private void UpdateListeningPreview(HotkeyListenMode mode)
+    {
+        HotkeyBinding preview = default;
+        if (mode == HotkeyListenMode.Gamepad)
+        {
+            if (lastPressedGamepadButton is { } button)
+                preview = new HotkeyBinding(button);
+        }
+        else
+        {
+            var modifiers = KeybindsHelper.GetRawModifierState(rawKeyboardState);
+            var mainKey = 0;
+            foreach (var key in currentKeysDown)
+            {
+                if (KeybindsHelper.IsModifierKey(key))
+                    continue;
+
+                mainKey = key;
+                break;
+            }
+
+            preview = new HotkeyBinding(mainKey, modifiers.Ctrl, modifiers.Shift, modifiers.Alt);
+        }
+
+        var revision = KeyboardLayoutLabels.Revision;
+        if (preview.Equals(listeningPreview) && revision == listeningPreviewRevision &&
+            (preview.IsEmpty || listeningText.Length != 0))
+            return;
+
+        listeningPreview = preview;
+        listeningPreviewRevision = revision;
+        listeningText = preview.IsEmpty ? string.Empty : KeybindsHelper.FormatBinding(preview);
     }
 
     private void UpdateKeyStates()
@@ -691,12 +800,13 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
         }
     }
 
-    private void ProcessHotkeys()
+    private void ProcessHotkeys(long epoch)
     {
         // Lock-free: this runs every 16ms.
         var entries = entriesSnapshot;
 
         var textInputActive = KeybindsHelper.IsTextInputActive();
+        var imgui = ImGuiInput;
         var isFocused = WindowHelper.IsGameWindowFocused();
 
         // One timestamp for every entry this tick.
@@ -708,6 +818,10 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
                 continue;
 
             if (entry.RequireGameFocus && !isFocused)
+                continue;
+
+            var physicalDown = entry.BlockWhenImGuiTextInputActive && IsPhysicallyDown(entry.Binding);
+            if (BlocksForImGui(entry, imgui, physicalDown))
                 continue;
 
             if (entry.BlockedWhileDown)
@@ -733,7 +847,7 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
             if (entry.Binding.IsGamepadBinding && NoireService.GamepadState != null)
             {
                 if (IsGamepadTriggered(entry, now))
-                    QueueTrigger(entry);
+                    QueueTrigger(entry, epoch, imgui.Epoch);
 
                 continue;
             }
@@ -742,9 +856,27 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
             {
                 var triggered = IsKeyboardTriggered(entry, now);
                 if (triggered)
-                    QueueTrigger(entry);
+                    QueueTrigger(entry, epoch, imgui.Epoch);
             }
         }
+    }
+
+    internal bool BlocksForImGui(HotkeyEntry entry, HotkeyImGuiInput input, bool physicalDown)
+    {
+        var changed = input.Epoch != entry.ImGuiFocusEpoch;
+        entry.ImGuiFocusEpoch = input.Epoch;
+        if (!entry.BlockWhenImGuiTextInputActive)
+        {
+            entry.ImGuiBlockedWhileDown = false;
+            return false;
+        }
+
+        if (!input.Active && !changed && !entry.ImGuiBlockedWhileDown)
+            return false;
+
+        ResetEntryState(entry);
+        entry.ImGuiBlockedWhileDown = physicalDown;
+        return input.Active || physicalDown;
     }
 
     private bool IsKeyboardTriggered(HotkeyEntry entry, long nowMs)
@@ -1059,6 +1191,20 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
         HotkeyManagerConfig.Save();
     }
 
+    private bool IsPhysicallyDown(HotkeyBinding binding)
+    {
+        if (binding.GamepadButton is { } button && NoireService.GamepadState is { } pad)
+            return pad.Raw(button) > 0f;
+
+        if (!binding.IsKeyboardBinding)
+            return false;
+
+        if (binding.IsModifierOnly)
+            return KeybindsHelper.AreRequiredModifiersDown(KeybindsHelper.GetRawModifierState(rawKeyboardState), binding);
+
+        return KeybindsHelper.IsRawKeyDown(rawKeyboardState, binding.VkCode);
+    }
+
     private bool GetIsDown(HotkeyEntry entry)
     {
         if (entry.Binding.IsGamepadBinding && entry.Binding.GamepadButton.HasValue && NoireService.GamepadState != null)
@@ -1179,28 +1325,48 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
         return NoireService.KeyState[binding.VkCode];
     }
 
-    private string GetListeningDisplayText(HotkeyListenMode mode, string buttonLabel, bool showOnlyBinding)
+    private sealed class HotkeyButtonText
     {
-        if (mode == HotkeyListenMode.Gamepad && NoireService.GamepadState != null)
+        private HotkeyBinding binding;
+        private string? caption;
+        private string? preview;
+        private bool listening;
+        private HotkeyListenMode mode;
+        private int layoutRevision;
+
+        internal string Label { get; private set; } = string.Empty;
+        internal string Tooltip { get; private set; } = string.Empty;
+
+        internal void Update(HotkeyEntry entry, string label, bool active, HotkeyListenMode listenMode, string? pending)
         {
-            var listeningText = KeybindsHelper.FormatListeningGamepadInput(NoireService.GamepadState);
-            if (string.IsNullOrWhiteSpace(listeningText))
-                listeningText = "Press a gamepad button...";
+            var revision = KeyboardLayoutLabels.Revision;
+            if (caption == label && preview == pending && listening == active && mode == listenMode &&
+                layoutRevision == revision && binding.Equals(entry.Binding))
+                return;
 
-            return showOnlyBinding ? listeningText : $"{buttonLabel}: {listeningText}";
+            caption = label;
+            preview = pending;
+            listening = active;
+            mode = listenMode;
+            layoutRevision = revision;
+            binding = entry.Binding;
+            var keyText = !active ? KeybindsHelper.FormatBinding(binding) :
+                !string.IsNullOrEmpty(pending) ? pending :
+                listenMode == HotkeyListenMode.Gamepad ? "Press a gamepad button..." : "Press a key...";
+            var visible = label.Length == 0 ? keyText : $"{label}: {keyText}";
+            Label = $"{visible}##NoireHotkey_{entry.Id}";
+            Tooltip = active ? $"{keyText}\nEsc to cancel." : $"{keyText}\nRight-click to clear.";
         }
-
-        // Published by the detection tick, which refills the buffers every 16ms.
-        var keyboardText = listeningKeyboardText;
-        if (string.IsNullOrWhiteSpace(keyboardText))
-            keyboardText = "Press a key...";
-
-        return showOnlyBinding ? keyboardText : $"{buttonLabel}: {keyboardText}";
     }
 
-    internal void QueueTrigger(HotkeyEntry entry)
+    internal void QueueTrigger(HotkeyEntry entry) => QueueTrigger(entry, CaptureEpoch, ImGuiInput.Epoch);
+
+    private void QueueTrigger(HotkeyEntry entry, long epoch, long imguiEpoch)
     {
-        if (disposed)
+        if (disposed || captureReleasePending || epoch != CaptureEpoch)
+            return;
+
+        if (entry.BlockWhenImGuiTextInputActive && !CanDispatchDuringImGui(imguiEpoch))
             return;
 
         if (Interlocked.Increment(ref pendingTriggerCount) > MaxPendingTriggers)
@@ -1211,7 +1377,7 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
             NoireLogger.LogWarning(this, $"More than {MaxPendingTriggers} hotkey triggers are waiting for the framework thread; the oldest trigger was dropped.");
         }
 
-        pendingTriggers.Enqueue(entry);
+        pendingTriggers.Enqueue(new PendingTrigger(entry, epoch, imguiEpoch));
     }
 
     // Framework thread only. Skips hotkeys unregistered since detection.
@@ -1220,16 +1386,25 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
         // Only what was queued: detection keeps feeding the queue and would hold the frame open.
         var toDrain = Volatile.Read(ref pendingTriggerCount);
 
-        while (toDrain-- > 0 && pendingTriggers.TryDequeue(out var entry))
+        while (toDrain-- > 0 && pendingTriggers.TryDequeue(out var pending))
         {
             Interlocked.Decrement(ref pendingTriggerCount);
 
-            // Checked here: a hotkey removed since detection must not reach a retired callback.
-            if (entry.Unregistered)
+            var entry = pending.Entry;
+            if (entry.Unregistered || captureReleasePending || pending.CaptureEpoch != CaptureEpoch)
+                continue;
+
+            if (entry.BlockWhenImGuiTextInputActive && !CanDispatchDuringImGui(pending.ImGuiEpoch))
                 continue;
 
             TriggerHotkey(entry);
         }
+    }
+
+    private bool CanDispatchDuringImGui(long epoch)
+    {
+        var input = ImGuiInput;
+        return !input.Active && epoch == input.Epoch;
     }
 
     private void ClearPendingTriggers()
@@ -1260,7 +1435,7 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
         currentKeysDown.Clear();
         lastPressedKey = null;
         lastPressedGamepadButton = null;
-        listeningKeyboardText = string.Empty;
+        listeningText = string.Empty;
         postListeningBlockKeyCode = 0;
 
         StopListening();
@@ -1277,10 +1452,16 @@ public class NoireHotkeyManager : NoireModuleBase<NoireHotkeyManager, HotkeyMana
 
         // A module disposed while active would stay attached to the framework.
         if (NoireService.IsInitialized())
+        {
             NoireService.Framework.Update -= OnFrameworkUpdate;
+            NoireService.PluginInterface.UiBuilder.Draw -= OnUiDraw;
+            NoireService.PluginInterface.UiBuilder.HideUi -= OnUiHidden;
+        }
 
         StopUpdateTimer();
         ResetInputState();
+        captureReleasePending = false;
+        ObserveImGuiTextInput(false);
 
         lock (hotkeyLock)
         {

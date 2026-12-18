@@ -6,12 +6,8 @@ using static TerraFX.Interop.DirectX.DirectX;
 
 namespace NoireLib.Draw3D.Core;
 
-internal static unsafe class ShaderCompiler
+internal static unsafe partial class ShaderCompiler
 {
-    private const uint D3DCompileDebug = 1u << 0;              // D3DCOMPILE_DEBUG
-    private const uint D3DCompileOptimizationLevel3 = 1u << 15; // D3DCOMPILE_OPTIMIZATION_LEVEL3
-    private const uint D3DCompileWarningsAreErrors = 1u << 18;  // D3DCOMPILE_WARNINGS_ARE_ERRORS
-
     public static bool TryCompile(
         string name,
         string source,
@@ -27,11 +23,6 @@ internal static unsafe class ShaderCompiler
         var sourceBytes = Encoding.UTF8.GetBytes(source);
         var entryBytes = Encoding.UTF8.GetBytes(entryPoint + "\0");
         var profileBytes = Encoding.UTF8.GetBytes(profile + "\0");
-
-        var flags = D3DCompileOptimizationLevel3 | D3DCompileWarningsAreErrors;
-#if DEBUG
-        flags |= D3DCompileDebug;
-#endif
 
         var pins = new List<GCHandle>();
         try
@@ -67,7 +58,7 @@ internal static unsafe class ShaderCompiler
                         defineCount > 0 ? macros : null,
                         null,
                         (sbyte*)entry, (sbyte*)prof,
-                        flags, 0,
+                        Flags, 0,
                         bytecode.GetAddressOf(), errors.GetAddressOf());
 
                     if (hr < 0)

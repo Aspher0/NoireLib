@@ -29,6 +29,14 @@ POST /noire/v1/{api}/{member}
 `args` is an object keyed by parameter name, or an array in declaration order. A member marked
 `readonly` in the manifest also answers a bare `GET` on the same path.
 
+`timeoutMs` is how long the listener lets the member run before it answers `Timeout`; without it, the member's own
+`TimeoutSeconds` applies. A caller waits that long for the answer, plus a margin.
+
+One connection carries one request after another. An answer says `Connection: keep-alive` while the listener waits for
+the next request on it, up to the listener's `KeepAliveTimeout` (fifteen seconds); otherwise it says
+`Connection: close` and the connection ends. A request that sends `Connection: close` has its connection closed after
+its answer.
+
 The answer is always one envelope:
 
 ```json

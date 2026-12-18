@@ -35,7 +35,10 @@ internal static class RemoteWireTransport
             AllowAutoRedirect = false,
             UseCookies = false,
             UseProxy = false,
+            // One connection serves many calls. It is dropped once idle well before the listener's keep-alive ends, so the
+            // listener never closes a connection this side is about to reuse.
             PooledConnectionLifetime = TimeSpan.FromSeconds(5),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(5),
             ConnectTimeout = TimeSpan.FromSeconds(5),
         };
 
@@ -56,7 +59,6 @@ internal static class RemoteWireTransport
         using var request = new HttpRequestMessage(method, instance.BaseUrl.TrimEnd('/') + path);
         request.Version = HttpVersion.Version11;
         request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
-        request.Headers.ConnectionClose = true;
 
         if (method == HttpMethod.Post)
         {

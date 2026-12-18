@@ -1,0 +1,54 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows7.0</TargetFramework>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>NoireBrowser</AssemblyName>
+    <RootNamespace>NoireDraw3DDemoPlugin.Browser.Host</RootNamespace>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <IsPackable>false</IsPackable>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Native/adblock/**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CefSharp.OffScreen.NETCore" Version="152.0.100" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\NoireLib.BrowserHost\NoireLib.BrowserHost.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Chrome\*.html;Chrome\*.js" LogicalName="NoireDraw3DDemoPlugin.Browser.Host.Chrome.%(Filename)%(Extension)" />
+    <None Include="Native/noire_adblock.dll" CopyToOutputDirectory="PreserveNewest" Link="noire_adblock.dll" />
+  </ItemGroup>
+
+  <Target Name="VerifyNativeAdblock" BeforeTargets="PrepareForBuild">
+    <PropertyGroup>
+      <_AdblockBinary>$(MSBuildProjectDirectory)/Native/noire_adblock.dll</_AdblockBinary>
+      <_AdblockChecksum>$(_AdblockBinary).sha256</_AdblockChecksum>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_AdblockBinary)') or !Exists('$(_AdblockChecksum)')" Text="Native adblock artifact or checksum missing. Run Native/adblock/Build.ps1." />
+    <ReadLinesFromFile File="$(_AdblockChecksum)">
+      <Output TaskParameter="Lines" ItemName="_AdblockExpectedHash" />
+    </ReadLinesFromFile>
+    <GetFileHash Files="$(_AdblockBinary)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="_AdblockActualHash" />
+    </GetFileHash>
+    <Error Condition="'@(_AdblockExpectedHash)' != '$(_AdblockActualHash)'" Text="Native adblock checksum mismatch. Run Native/adblock/Build.ps1." />
+  </Target>
+
+</Project>

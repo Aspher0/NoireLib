@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Text;
+using System.Threading;
 
 namespace NoireLib.Draw3D;
 
@@ -11,6 +12,18 @@ namespace NoireLib.Draw3D;
 /// </summary>
 public sealed unsafe class Draw3DDiagnostics
 {
+    internal static ReplayPerfMeter ReplayMeter { get; } = new();
+
+    /// <summary>Gets or sets whether to collect replay counters and sparse render-thread timings.</summary>
+    public bool MeasureReplayPerformance
+    {
+        get => ReplayMeter.Enabled;
+        set => ReplayMeter.Enabled = value;
+    }
+
+    /// <summary>Gets the latest capture and timed replay frames while measurements are enabled.</summary>
+    public Draw3DReplayMeasurements? ReplayPerformance => ReplayMeter.Read();
+
     /// <summary>Gets the orientation overrides both import paths apply, for a model authored in an unexpected convention.</summary>
     public Assets.Draw3DImportFlips ImportFlips { get; } = new();
 
@@ -23,14 +36,36 @@ public sealed unsafe class Draw3DDiagnostics
 
     internal Draw3DDiagnostics() { }
 
+    internal bool HasPendingFrameWork => validateFramesRemaining > 0 || probePending || groundGridPending
+        || calibrationStage is 1 or 3 || MeasureReplayPerformance;
+
     /// <summary>Gets or sets whether the layer projects with the captured GPU camera constants whenever a frame has them (default true).</summary>
     public bool PreferCapturedCamera { get; set; } = true;
 
     /// <summary>Gets or sets whether the temporal anti-aliasing jitter is removed from the captured camera before compositing (default true).</summary>
     public bool RemoveTemporalJitter { get; set; } = true;
 
+    /// <summary>
+    /// Gets or sets whether the layer, injected under the game's UI, also scales the present buffer's alpha down by its
+    /// coverage (default true). The game's final pass reads that alpha back for its bright effects; left as it was, a
+    /// glow behind an opaque object shows through it.
+    /// </summary>
+    public bool CoverGameAlpha { get; set; } = true;
+
     /// <summary>Gets or sets whether the layer is temporally resolved. Occlusion edges against the game's jittered depth settle (default true).</summary>
     public bool TemporalStabilization { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets whether materials asking for the game's lights get them (default true). Off, every material keeps
+    /// Draw3D's own light.
+    /// </summary>
+    public bool GameLighting { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets whether a shadow caster that moves, appears or goes away makes the game redraw the cached shadow maps
+    /// of the lights near it (default true). Off, a cached map shows the caster once the game next redraws it.
+    /// </summary>
+    public bool ShadowMapRefresh { get; set; } = true;
 
     /// <summary>
     /// Gets or sets whether a geometry shader the game left bound is unbound while the layer draws and rebound after
@@ -67,6 +102,27 @@ public sealed unsafe class Draw3DDiagnostics
     /// <summary>Gets where the layer went in during the last presented frame: the rule, the bind and the bind count.</summary>
     public string InjectionDescription => NoireDraw3D.RenderTargetTapForDiagnostics?.InjectionDescription ?? "no render-target tap";
 
+    /// <summary>Requests a text report of one full frame's shadow draw groups on the draw thread.</summary>
+    /// <param name="complete">Receiver of the report, or null text if cancelled.</param>
+    /// <param name="cancellationToken">Cancellation of the pending capture.</param>
+    /// <returns>Whether the capture was armed.</returns>
+    public bool TryCaptureShadowReport(Action<string?> complete, CancellationToken cancellationToken = default)
+        => NoireDraw3D.TryCaptureShadowReport(complete, cancellationToken);
+
+    /// <summary>Requests a text report of one frame's render-target binds on the draw thread.</summary>
+    /// <param name="complete">Receiver of the report, or null text if cancelled.</param>
+    /// <param name="cancellationToken">Cancellation of the pending capture.</param>
+    /// <returns>Whether the capture was armed.</returns>
+    public bool TryCaptureBindReport(Action<string?> complete, CancellationToken cancellationToken = default)
+        => NoireDraw3D.RenderTargetTapForDiagnostics?.TryArmBindReport(complete, cancellationToken) == true;
+
+    /// <summary>Requests a text-only Game Replay report on the draw thread.</summary>
+    /// <param name="complete">Receiver of the report, or null text if unavailable.</param>
+    /// <param name="cancellationToken">Cancellation of the pending capture.</param>
+    /// <returns>Whether the capture was armed.</returns>
+    public bool TryCaptureGameLightingReport(Action<string?> complete, CancellationToken cancellationToken = default)
+        => NoireDraw3D.TryCaptureGameLightingReport(complete, cancellationToken);
+
     /// <summary>Logs one frame's render-target bind sequence, a few frames from now.</summary>
     public void CaptureBindSequence() => NoireDraw3D.RenderTargetTapForDiagnostics?.ArmCapture();
 
@@ -87,6 +143,20 @@ public sealed unsafe class Draw3DDiagnostics
         {
             if (NoireDraw3D.RenderTargetTapForDiagnostics is { } tap)
                 tap.OpaqueDepthBind = value;
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets the bind, numbered as in <see cref="CaptureBindSequence"/>, whose end takes the water-surface depth snapshot,
+    /// 0 (the default) taking it as the first single-target bind after the opaque snapshot whose draws write depth ends.
+    /// </summary>
+    public int WaterDepthBind
+    {
+        get => NoireDraw3D.RenderTargetTapForDiagnostics?.WaterDepthBind ?? 0;
+        set
+        {
+            if (NoireDraw3D.RenderTargetTapForDiagnostics is { } tap)
+                tap.WaterDepthBind = value;
         }
     }
 
@@ -142,6 +212,13 @@ public sealed unsafe class Draw3DDiagnostics
     /// <summary>Formats the current stats snapshot.</summary>
     /// <returns>The formatted snapshot.</returns>
     public string GetStatsText() => NoireDraw3D.Stats.ToString();
+
+    /// <summary>Starts a bounded CPU-only trace of the next eight seconds of camera uploads and layer composites.</summary>
+    public void ArmCameraFrameTrace() => NoireDraw3D.ArmCameraFrameTrace();
+
+    /// <summary>Returns the current camera trace as text without arming another capture.</summary>
+    /// <returns>The trace, or an empty string if none was armed.</returns>
+    public string GetCameraFrameTrace() => NoireDraw3D.GetCameraFrameTrace();
 
     internal void OnFrame(in FrameContext frame, in GameRenderSources.CameraData cam, bool hasDepth)
     {

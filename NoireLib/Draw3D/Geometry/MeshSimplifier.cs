@@ -135,8 +135,9 @@ public static partial class MeshSimplifier
     /// <param name="indices">Full-resolution indices.</param>
     /// <param name="targetRatios">Descending target triangle fractions (0..1), one per desired LOD level.</param>
     /// <param name="name">Optional debug name carried onto each LOD mesh.</param>
+    /// <param name="reorder">Whether each level's triangles are reordered for the GPU's vertex cache. False for a blended surface, whose triangles blend in order.</param>
     /// <returns>The LOD meshes, possibly fewer than requested or none.</returns>
-    public static Mesh[] BuildLods(Vertex3D[] vertices, uint[] indices, ReadOnlySpan<float> targetRatios, string? name = null)
+    public static Mesh[] BuildLods(Vertex3D[] vertices, uint[] indices, ReadOnlySpan<float> targetRatios, string? name = null, bool reorder = false)
     {
         ArgumentNullException.ThrowIfNull(vertices);
         ArgumentNullException.ThrowIfNull(indices);
@@ -152,7 +153,7 @@ public static partial class MeshSimplifier
             if (triangles >= prevTriangles || triangles < 1)
                 continue;
 
-            lods.Add(MakeMesh(result.Vertices, result.Indices, name));
+            lods.Add(MakeMesh(result.Vertices, result.Indices, name, reorder));
             prevTriangles = triangles;
         }
 
@@ -169,7 +170,7 @@ public static partial class MeshSimplifier
                 if (triangles >= prevTriangles || triangles < 1)
                     continue;
 
-                lods.Add(MakeMesh(result.Vertices, result.Indices, name));
+                lods.Add(MakeMesh(result.Vertices, result.Indices, name, reorder));
                 prevTriangles = triangles;
             }
         }
@@ -177,8 +178,14 @@ public static partial class MeshSimplifier
         return lods.ToArray();
     }
 
-    private static Mesh MakeMesh(Vertex3D[] vertices, uint[] indices, string? name)
+    private static Mesh MakeMesh(Vertex3D[] vertices, uint[] indices, string? name, bool reorder)
     {
+        if (reorder)
+        {
+            MeshOptimizer.OptimizeVertexCache(indices, vertices.Length);
+            vertices = MeshOptimizer.OptimizeVertexFetch(vertices, indices);
+        }
+
         if (vertices.Length <= ushort.MaxValue)
         {
             var indices16 = new ushort[indices.Length];

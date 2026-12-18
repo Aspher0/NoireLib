@@ -16,7 +16,9 @@ internal sealed unsafe class RenderStats : IDisposable
     public long FramesSkippedNoCamera;
     public long FramesSkippedZeroSize;
     public long FramesSkippedEmpty;
+    public long FramesSkippedTransparent;
     public long FramesSkippedUiHidden;
+    public long FramesMissedPreUi;
     public long DepthOffFrames;
     public long DisposedAssetDraws;
     public long DynamicGeometryOverflows;
@@ -32,6 +34,7 @@ internal sealed unsafe class RenderStats : IDisposable
     public int Triangles;
     public int Batches;
     public int CulledItems;
+    public int OccludedGroups;
     public int VisibleItems;
     public int ProtectRects;
     public int ObjectCbUpdates;
@@ -63,6 +66,7 @@ internal sealed unsafe class RenderStats : IDisposable
         Triangles = 0;
         Batches = 0;
         CulledItems = 0;
+        OccludedGroups = 0;
         VisibleItems = 0;
         ProtectRects = 0;
         ObjectCbUpdates = 0;
@@ -146,6 +150,7 @@ internal sealed unsafe class RenderStats : IDisposable
         FramesSkippedZeroSize = 0;
         FramesSkippedEmpty = 0;
         FramesSkippedUiHidden = 0;
+        FramesMissedPreUi = 0;
         DepthOffFrames = 0;
         DisposedAssetDraws = 0;
         DynamicGeometryOverflows = 0;

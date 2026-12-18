@@ -34,6 +34,8 @@ public class Draw3DImShapeStyleTests
         style.FillOpacity.Should().Be(0.6f);
         style.DecalHeight.Should().Be(4f);
         style.Segments.Should().Be(64);
+        style.MiterLimit.Should().Be(4f);
+        style.RoundSegments.Should().Be(8);
     }
 
     /// <summary>The zero-valued defaults, so a future initializer cannot quietly change them.</summary>

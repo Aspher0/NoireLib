@@ -1,0 +1,47 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<title>New tab</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { min-height: 100vh; background: #202124; color: #e8eaed; font: 15px "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; padding: 8vh 6vw; }
+  h1 { font-weight: 300; font-size: 34px; letter-spacing: 1px; color: #9aa0a6; margin-bottom: 28px; }
+  form { width: min(640px, 90%); display: flex; }
+  input { flex: 1; height: 46px; border-radius: 23px; border: 1px solid #5f6368; background: #303134; color: #e8eaed; font-size: 16px; padding: 0 22px; outline: none; }
+  input:focus { border-color: #8ab4f8; }
+  h2 { margin: 40px 0 12px; font-size: 13px; color: #9aa0a6; text-transform: uppercase; letter-spacing: 1px; align-self: flex-start; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; width: 100%; }
+  a.card { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 14px 8px; border-radius: 10px; background: #303134; color: #e8eaed; text-decoration: none; overflow: hidden; }
+  a.card:hover { background: #3c4043; }
+  a.card img { width: 24px; height: 24px; }
+  a.card span { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .empty { color: #9aa0a6; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>NoireBrowser</h1>
+<form onsubmit="go(event)"><input id="q" placeholder="Search or enter address" autofocus autocomplete="off"></form>
+<h2>Bookmarks</h2>
+<div class="grid" id="marks"><span class="empty">None yet.</span></div>
+<h2>Recent</h2>
+<div class="grid" id="recent"><span class="empty">Nothing yet.</span></div>
+<script>
+  function go(e) { e.preventDefault(); const v = document.getElementById('q').value.trim(); if (v) location.href = 'noire://action/navigate?url=' + encodeURIComponent(v); }
+  function favicon(url) { try { return new URL(url).origin + '/favicon.ico'; } catch { return ''; } }
+  function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
+  function fill(id, items) {
+    if (!items.length) return;
+    const el = document.getElementById(id); el.innerHTML = '';
+    for (const it of items) {
+      const a = document.createElement('a'); a.className = 'card'; a.href = it.url; a.title = it.url;
+      a.innerHTML = `<img src="${favicon(it.url)}" onerror="this.style.visibility='hidden'"><span>${esc(it.title || it.url)}</span>`;
+      el.appendChild(a);
+    }
+  }
+  fetch('noire://data/bookmarks').then(r => r.json()).then(b => fill('marks', b)).catch(() => {});
+  fetch('noire://data/history?limit=18&distinct=1').then(r => r.json()).then(h => fill('recent', h)).catch(() => {});
+</script>
+</body>
+</html>

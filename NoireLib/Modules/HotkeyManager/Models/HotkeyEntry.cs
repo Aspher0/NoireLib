@@ -213,6 +213,22 @@ public sealed class HotkeyEntry
         }
     }
 
+    private volatile bool blockWhenImGuiTextInputActive;
+
+    /// <summary>Blocks this hotkey while an ImGui text field is active and until its key is released.</summary>
+    public bool BlockWhenImGuiTextInputActive
+    {
+        get => blockWhenImGuiTextInputActive;
+        set
+        {
+            if (blockWhenImGuiTextInputActive == value)
+                return;
+
+            blockWhenImGuiTextInputActive = value;
+            Owner?.OnEntryOptionChanged(this);
+        }
+    }
+
     private bool requireGameFocus = true;
 
     /// <summary>
@@ -291,6 +307,8 @@ public sealed class HotkeyEntry
     // Whether this hotkey is suppressed until its key is released, set when a rebind capture or a game text input
     // claims the key while it is down, tracked apart from Activation.
     internal bool BlockedWhileDown { get; set; }
+    internal bool ImGuiBlockedWhileDown { get; set; }
+    internal long ImGuiFocusEpoch { get; set; }
 
     private volatile NoireHotkeyManager? owner;
 

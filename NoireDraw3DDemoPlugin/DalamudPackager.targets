@@ -1,0 +1,36 @@
+<Project>
+  <Target Name="PackageNoireDraw3DDemo" AfterTargets="Build"
+          Condition="'$(Configuration)' == 'Debug' or '$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <_DemoPackZip Condition="'$(Configuration)' == 'Release'">true</_DemoPackZip>
+      <_DemoPackZip Condition="'$(Configuration)' == 'Debug'">false</_DemoPackZip>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(_DemoPackZip)' == 'true'">
+      <_DemoPackSymbol Include="$(TargetDir)**\*.pdb" />
+    </ItemGroup>
+    <DalamudPackager ProjectDir="$(ProjectDir)"
+                    OutputPath="$(OutputPath)"
+                    AssemblyName="$(AssemblyName)"
+                    MakeZip="$(_DemoPackZip)"
+                    Author="$(Author)"
+                    Name="$(Name)"
+                    MinimumDalamudVersion="$(MinimumDalamudVersion)"
+                    Punchline="$(Punchline)"
+                    Description="$(Description)"
+                    ApplicableVersion="$(ApplicableVersion)"
+                    RepoUrl="$(RepoUrl)"
+                    Tags="$(Tags)"
+                    CategoryTags="$(CategoryTags)"
+                    DalamudApiLevel="$(DalamudApiLevel)"
+                    LoadRequiredState="$(LoadRequiredState)"
+                    LoadSync="$(LoadSync)"
+                    CanUnloadAsync="$(CanUnloadAsync)"
+                    LoadPriority="$(LoadPriority)"
+                    ImageUrls="$(ImageUrls)"
+                    IconUrl="$(IconUrl)"
+                    Changelog="$(Changelog)"
+                    AcceptsFeedback="$(AcceptsFeedback)"
+                    FeedbackMessage="$(FeedbackMessage)"
+                    Exclude="@(_DemoPackSymbol->'%(RecursiveDir)%(Filename)%(Extension)')" />
+  </Target>
+</Project>

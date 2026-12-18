@@ -135,7 +135,8 @@ hotkeyManager?.RegisterHotkey(new HotkeyEntry
 - `FixedRepeatDelay`: Delay between repeats when `Repeat` is fixed.
 - `RepeatDelayMin`/`RepeatDelayMax`: Bounds for random repeat delay.
 - `UseRandomRepeatDelay`: Randomize repeat delay between min/max.
-- `BlockWhenTextInputActive`: Prevent firing while text input is active (default `true`).
+- `BlockWhenTextInputActive`: Block while an FFXIV text field is active (default `true`).
+- `BlockWhenImGuiTextInputActive`: Block while an ImGui text field is active, until the key is released (default `false`).
 - `BlockGameInput`: Block the associated game inputs when triggering (default `false`).
 - `RequireGameFocus`: Require the game window to be focused for the hotkey to trigger (default `true`).
 
@@ -296,7 +297,7 @@ of sets like the one above coalesces into a single write while the game is runni
 one frame is one save, not one per property.
 
 - Every configurable option behaves this way: `Enabled`, `ActivationMode`, `HoldDelay`, `FixedRepeatDelay`,
-  `RepeatDelayMin`/`RepeatDelayMax`, `UseRandomRepeatDelay`, `BlockWhenTextInputActive`, `RequireGameFocus`,
+  `RepeatDelayMin`/`RepeatDelayMax`, `UseRandomRepeatDelay`, `BlockWhenTextInputActive`, `BlockWhenImGuiTextInputActive`, `RequireGameFocus`,
   `BlockGameInput`, and `DisplayName`.
 - Assigning `Binding` is equivalent to calling `SetHotkeyBinding`: it raises the binding-changed notifications on
   the framework thread and persists, exactly as that method does.
@@ -408,7 +409,7 @@ hotkeyManager?.SetShouldSaveKeybinds(true);
 
 A stored record carries the binding **and every option**: `DisplayName`, `Enabled`, `ActivationMode`,
 `HoldDelay`, `FixedRepeatDelay`, `RepeatDelayMin`/`RepeatDelayMax`, `UseRandomRepeatDelay`,
-`BlockWhenTextInputActive`, `RequireGameFocus`, and `BlockGameInput`. A change a user makes at runtime therefore
+`BlockWhenTextInputActive`, `BlockWhenImGuiTextInputActive`, `RequireGameFocus`, and `BlockGameInput`. A change a user makes at runtime therefore
 survives a restart.
 
 `Callback` and `SuppressGameInput` are the exceptions: both are runtime state rather than settings, and neither

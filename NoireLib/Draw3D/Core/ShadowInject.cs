@@ -2,7 +2,6 @@ using NoireLib.Draw3D.Geometry;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
-using System.Runtime.InteropServices;
 using TerraFX.Interop.DirectX;
 
 namespace NoireLib.Draw3D.Core;
@@ -13,32 +12,35 @@ internal sealed unsafe class ShadowInject : IDisposable
 {
     internal readonly record struct Item(Mesh Mesh, Matrix4x4 World);
 
-    // g_CameraParameter: m_ViewMatrix (three rows) at byte 0, m_ProjectionMatrix (four rows) at byte 288.
-    private const int ViewOffset = 0;
-    private const int ViewSize = 48;
-    private const int ClipOffset = 288;
-    private const int ClipSize = 64;
+    // The probe also reports the known native projection offset.
+    internal const int ViewSize = 48;
+    internal const int ClipOffset = 288;
+    internal const int ClipSize = 64;
 
-    // The near-field map binds a constant buffer of exactly one matrix.
-    private const int DirectVpSize = 64;
+    // Legacy direct world-to-clip layout.
+    internal const int DirectVpSize = 64;
 
     private const int MatrixBufferSize = ViewSize + ClipSize;
 
     private const int MaxScratchPool = 8;
+    private const int MaxCameraLayouts = 128;
+    private const int ShaderLookupRetryMs = 1000;
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ShadowCBData
-    {
-        public Matrix4x4 World;
-        public Vector4 Mode;
-    }
+    private readonly record struct CameraEntry(ShadowCameraLayout? Layout, bool HasCameraBinding, long RetryAt);
+
 
     // The shadow passes run before the frame's submissions arrive. They draw the previous frame's set.
     private readonly object gate = new();
+    private bool disposed;
     private List<Item> pending = new(16);
     private List<Item> active = new(16);
 
     private readonly StateGuard guard = new();
+    private readonly ShadowObjectConstants objectConstants = new();
+
+    private readonly Dictionary<nint, CameraEntry> cameraLayouts = new(MaxCameraLayouts);
+    private readonly nint[] cameraOrder = new nint[MaxCameraLayouts];
+    private int nextCamera;
 
     private GpuBuffer? objectCb;
     private ID3D11Buffer* matrixBuffer;
@@ -57,6 +59,8 @@ internal sealed unsafe class ShadowInject : IDisposable
 
     public int LastInjectedCount { get; private set; }
 
+    internal int LastDrawCalls { get; private set; }
+
     // The near-field map is redrawn every frame.
     public int LastNearFieldCount { get; private set; }
 
@@ -67,33 +71,48 @@ internal sealed unsafe class ShadowInject : IDisposable
     public int LastSkippedCount { get; private set; }
 
     private int bindsThisFrame;
+    private int drawCallsThisFrame;
     private int enteredThisFrame;
     private int skippedThisFrame;
     private int nearFieldThisFrame;
+    private int otherSlotThisFrame;
+    private int cameraMissingThisFrame;
+    private int noDepthThisFrame;
+
+    internal string DescribeActiveFrame()
+    {
+        lock (gate)
+            return $"{active.Count} active casters, {pending.Count} queued for next frame, groups entered {enteredThisFrame}, drawn {bindsThisFrame}, draw calls {drawCallsThisFrame}, object CB uploads/binds {objectConstants.Uploads}/{objectConstants.Binds}, skipped {skippedThisFrame}, reflected non-b0 {otherSlotThisFrame}, direct-VP {nearFieldThisFrame}, camera unavailable {cameraMissingThisFrame}, no depth writes {noDepthThisFrame}, meshes in last completed group {(bindsThisFrame > 0 ? LastInjectedCount : 0)}";
+    }
 
     public bool HasWork
     {
         get
         {
             lock (gate)
-                return active.Count > 0 || pending.Count > 0;
+                return !disposed && (active.Count > 0 || pending.Count > 0);
         }
     }
 
     public void Enqueue(in Item item)
     {
         lock (gate)
-            pending.Add(item);
+        {
+            if (!disposed)
+                pending.Add(item);
+        }
     }
 
     public void Clear()
     {
         lock (gate)
-        {
-            pending.Clear();
-            active.Clear();
-        }
+            ClearQueues();
+    }
 
+    private void ClearQueues()
+    {
+        pending.Clear();
+        active.Clear();
         tracedModes[0] = false;
         tracedModes[1] = false;
     }
@@ -102,83 +121,107 @@ internal sealed unsafe class ShadowInject : IDisposable
     {
         lock (gate)
         {
+            if (disposed)
+                return;
+
             (active, pending) = (pending, active);
             pending.Clear();
+            objectConstants.BeginFrame();
         }
 
         LastBindCount = bindsThisFrame;
+        LastDrawCalls = drawCallsThisFrame;
         LastEnteredCount = enteredThisFrame;
         LastSkippedCount = skippedThisFrame;
         LastNearFieldCount = nearFieldThisFrame;
         bindsThisFrame = 0;
+        drawCallsThisFrame = 0;
         enteredThisFrame = 0;
         skippedThisFrame = 0;
         nearFieldThisFrame = 0;
+        otherSlotThisFrame = 0;
+        cameraMissingThisFrame = 0;
+        noDepthThisFrame = 0;
     }
 
     public void Execute(RenderDevice device, ShaderLibrary shaders, ID3D11DeviceContext* ctx)
     {
         lock (gate)
         {
-            if (active.Count == 0)
+            if (disposed || active.Count == 0)
                 return;
         }
 
         enteredThisFrame++;
 
-        if (shaders.GetShadowDepth(device) is not { } pipeline || !EnsureResources(device))
+        if (!ShadowCameraLayout.WritesDepth(ctx))
         {
             skippedThisFrame++;
+            noDepthThisFrame++;
             return;
         }
 
+        if (!TryGetCamera(ctx, out var camera) || (camera.HasCameraBinding && camera.Layout == null))
+        {
+            skippedThisFrame++;
+            cameraMissingThisFrame++;
+            return;
+        }
+
+        var slot = camera.Layout?.Slot ?? 0;
         ID3D11Buffer* gameCb = null;
-        ctx->VSGetConstantBuffers(0, 1, &gameCb);
+        ctx->VSGetConstantBuffers(slot, 1, &gameCb);
         if (gameCb == null)
         {
             skippedThisFrame++;
+            cameraMissingThisFrame++;
             return;
         }
 
-        D3D11_BUFFER_DESC desc;
-        gameCb->GetDesc(&desc);
+        ShaderPipeline pipeline;
+        var mode = 0f;
+        try
+        {
+            D3D11_BUFFER_DESC desc;
+            gameCb->GetDesc(&desc);
+            if (!(camera.Layout?.Fits(desc.ByteWidth) ?? ShadowCameraLayout.IsLegacyDirect(desc.ByteWidth)))
+            {
+                skippedThisFrame++;
+                cameraMissingThisFrame++;
+                return;
+            }
 
-        float mode;
-        if (desc.ByteWidth >= ClipOffset + ClipSize)
-        {
-            mode = 0f;
+            var shadowPipeline = shaders.GetShadowDepth(device);
+            if (shadowPipeline == null || !EnsureMatrixResources(device))
+            {
+                skippedThisFrame++;
+                return;
+            }
+
+            pipeline = shadowPipeline;
+            // A constant buffer cannot be the source of a partial copy on every runtime.
+            var scratch = AcquireScratch(device, (int)desc.ByteWidth);
+            if (scratch == null)
+            {
+                skippedThisFrame++;
+                return;
+            }
+
+            ctx->CopyResource((ID3D11Resource*)scratch, (ID3D11Resource*)gameCb);
+            if (camera.Layout is { } layout)
+            {
+                CopyWindow(ctx, scratch, layout.ViewOffset, 0, ViewSize);
+                CopyWindow(ctx, scratch, layout.ClipOffset, ViewSize, ClipSize);
+            }
+            else
+            {
+                mode = 1f;
+                CopyWindow(ctx, scratch, 0, ViewSize, DirectVpSize);
+            }
         }
-        else if (desc.ByteWidth == DirectVpSize)
-        {
-            mode = 1f;
-        }
-        else
+        finally
         {
             gameCb->Release();
-            skippedThisFrame++;
-            return;
-        }
-
-        // A constant buffer cannot be the source of a partial copy on every runtime.
-        var scratch = AcquireScratch(device, (int)desc.ByteWidth);
-        if (scratch == null)
-        {
-            gameCb->Release();
-            skippedThisFrame++;
-            return;
-        }
-
-        ctx->CopyResource((ID3D11Resource*)scratch, (ID3D11Resource*)gameCb);
-        gameCb->Release();
-
-        if (mode < 0.5f)
-        {
-            CopyWindow(ctx, scratch, ViewOffset, 0, ViewSize);
-            CopyWindow(ctx, scratch, ClipOffset, ViewSize, ClipSize);
-        }
-        else
-        {
-            CopyWindow(ctx, scratch, 0, ViewSize, DirectVpSize);
         }
 
         var modeIndex = mode < 0.5f ? 0 : 1;
@@ -206,10 +249,8 @@ internal sealed unsafe class ShadowInject : IDisposable
 
             var srv = matrixSrv;
             ctx->VSSetShaderResources(0, 1, &srv);
-            var ocb = objectCb!.Buffer;
-            ctx->VSSetConstantBuffers(1, 1, &ocb);
 
-            var drawn = DrawActive(ctx, mode);
+            var drawn = DrawActive(device, ctx, mode);
 
             LastInjectedCount = drawn;
             if (drawn > 0)
@@ -217,6 +258,8 @@ internal sealed unsafe class ShadowInject : IDisposable
                 bindsThisFrame++;
                 if (mode >= 0.5f)
                     nearFieldThisFrame++;
+                else if (slot != 0)
+                    otherSlotThisFrame++;
             }
         }
         finally
@@ -225,20 +268,67 @@ internal sealed unsafe class ShadowInject : IDisposable
         }
     }
 
-    private int DrawActive(ID3D11DeviceContext* ctx, float mode)
+    private bool TryGetCamera(ID3D11DeviceContext* ctx, out CameraEntry camera)
+    {
+        camera = default;
+        ID3D11VertexShader* shader = null;
+        ctx->VSGetShader(&shader, null, null);
+        if (shader == null)
+            return false;
+
+        try
+        {
+            var key = (nint)shader;
+            var cached = cameraLayouts.TryGetValue(key, out camera);
+            if (cached && (camera.RetryAt == 0 || Environment.TickCount64 < camera.RetryAt))
+                return true;
+
+            var bytecode = GameRenderSources.FindVertexShaderBytecode(key);
+            var layout = ShadowCameraLayout.Read(bytecode, out var hasBinding);
+            camera = new CameraEntry(layout, hasBinding, bytecode.IsEmpty ? Environment.TickCount64 + ShaderLookupRetryMs : 0);
+
+            if (!cached)
+            {
+                var old = cameraOrder[nextCamera];
+                if (old != 0)
+                {
+                    cameraLayouts.Remove(old);
+                    ((ID3D11VertexShader*)old)->Release();
+                }
+
+                // Keep the COM identity alive while its layout is cached.
+                shader->AddRef();
+                cameraOrder[nextCamera] = key;
+                nextCamera = (nextCamera + 1) % cameraOrder.Length;
+            }
+
+            cameraLayouts[key] = camera;
+            return true;
+        }
+        finally
+        {
+            shader->Release();
+        }
+    }
+
+    private int DrawActive(RenderDevice device, ID3D11DeviceContext* ctx, float mode)
     {
         var drawn = 0;
         lock (gate)
         {
-            foreach (var item in active)
+            if (disposed || active.Count == 0)
+                return 0;
+
+            objectCb ??= GpuBuffer.CreateConstant(device, (uint)sizeof(ShadowObjectConstants.Data));
+            var fallback = objectCb.Buffer;
+            ID3D11Buffer* boundObject = null;
+            for (var i = 0; i < active.Count; i++)
             {
+                var item = active[i];
                 if (item.Mesh is not { IndexCount: > 0 } mesh || mesh.Vb == null || mesh.Ib == null)
                     continue;
 
-                var data = default(ShadowCBData);
-                data.World = Matrix4x4.Transpose(item.World);
-                data.Mode = new Vector4(mode, 0f, 0f, 0f);
-                objectCb!.UpdateConstant(ctx, data);
+                objectConstants.Bind(device.Device, ctx, fallback, i, mode, item.World, ref boundObject);
 
                 var vb = mesh.Vb;
                 var stride = (uint)sizeof(Vertex3D);
@@ -246,6 +336,7 @@ internal sealed unsafe class ShadowInject : IDisposable
                 ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
                 ctx->IASetIndexBuffer(mesh.Ib, mesh.IndexFormat, 0);
                 ctx->DrawIndexed((uint)mesh.IndexCount, 0, 0);
+                drawCallsThisFrame++;
                 drawn++;
             }
         }
@@ -253,14 +344,10 @@ internal sealed unsafe class ShadowInject : IDisposable
         return drawn;
     }
 
-    private bool EnsureResources(RenderDevice device)
+    private bool EnsureMatrixResources(RenderDevice device)
     {
-        if (matrixSrv != null && objectCb != null)
+        if (matrixSrv != null)
             return true;
-
-        objectCb ??= GpuBuffer.CreateConstant(device, (uint)sizeof(ShadowCBData));
-        if (objectCb == null)
-            return false;
 
         if (matrixBuffer == null)
         {
@@ -442,10 +529,23 @@ internal sealed unsafe class ShadowInject : IDisposable
 
     public void Dispose()
     {
-        Clear();
+        lock (gate)
+        {
+            if (disposed)
+                return;
 
-        objectCb?.Dispose();
-        objectCb = null;
+            disposed = true;
+            ClearQueues();
+            objectConstants.Dispose();
+            objectCb?.Dispose();
+            objectCb = null;
+        }
+
+        foreach (var shader in cameraLayouts.Keys)
+            ((ID3D11VertexShader*)shader)->Release();
+        cameraLayouts.Clear();
+        Array.Clear(cameraOrder);
+        nextCamera = 0;
 
         if (matrixSrv != null) { matrixSrv->Release(); matrixSrv = null; }
         if (matrixBuffer != null) { matrixBuffer->Release(); matrixBuffer = null; }

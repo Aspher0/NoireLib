@@ -9,6 +9,7 @@ using System.Numerics;
 using GameCameraManager = FFXIVClientStructs.FFXIV.Client.Game.Control.CameraManager;
 using GameControl = FFXIVClientStructs.FFXIV.Client.Game.Control.Control;
 using KernelDevice = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Device;
+using RenderManager = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager;
 using RenderTargetManager = FFXIVClientStructs.FFXIV.Client.Graphics.Render.RenderTargetManager;
 
 namespace NoireLib.Draw3D.Core;
@@ -314,4 +315,180 @@ internal static unsafe class GameRenderSources
 
     private static bool DefaultActorInclude(IGameObject o)
         => o.ObjectKind is ObjectKind.Pc or ObjectKind.BattleNpc or ObjectKind.EventNpc;
+
+    internal readonly record struct GamePixelShader(nint DirectXObject);
+
+    // Identity of one of the renderer's shader packages: changes when the package is reloaded.
+    public static nint PackageIdentity(int package)
+    {
+        var handle = PackageHandle(package);
+        return handle != null ? (nint)handle->ShaderPackage : 0;
+    }
+
+    // The pixel shaders of Render.ShaderManager's package at that index, in file order, as the D3D objects the game binds.
+    public static bool CollectPackagePixelShaders(int package, List<GamePixelShader> into)
+    {
+        into.Clear();
+
+        var handle = PackageHandle(package);
+        if (handle == null || handle->ShaderPackage == null)
+            return false;
+
+        ref var shaders = ref handle->ShaderPackage->PixelShaders.Vector;
+        var count = shaders.LongCount;
+        for (var i = 0L; i < count; i++)
+        {
+            var shader = shaders[i].Value;
+            if (shader == null)
+            {
+                into.Add(default);
+                continue;
+            }
+
+            into.Add(new GamePixelShader((nint)shader->DirectXObject));
+        }
+
+        return true;
+    }
+
+    internal static ReadOnlySpan<byte> FindVertexShaderBytecode(nint directXObject)
+    {
+        var manager = RenderManager.Instance();
+        if (directXObject == 0 || manager == null)
+            return default;
+
+        var handles = manager->ShaderManager.ShaderPackageResourceHandles;
+        foreach (var pointer in handles)
+        {
+            var handle = pointer.Value;
+            if (handle == null || handle->ShaderPackage == null)
+                continue;
+
+            ref var shaders = ref handle->ShaderPackage->VertexShaders.Vector;
+            for (var i = 0L; i < shaders.LongCount; i++)
+            {
+                var shader = shaders[i].Value;
+                if (shader != null && (nint)shader->DirectXObject == directXObject && shader->DxbcBlob != null
+                    && shader->PVShader.DxbcBlobSize is > 0 and <= int.MaxValue)
+                    return new ReadOnlySpan<byte>(shader->DxbcBlob, (int)shader->PVShader.DxbcBlobSize);
+            }
+        }
+
+        return default;
+    }
+
+    private const string PostEffectFolder = "shader/sm5/posteffect/";
+
+    // The post-effect pixel shaders the game loaded from shader/sm5/posteffect, keyed by file name without folder or
+    // extension (ToneMapping, ToneAdjust, Fog_GU), as the D3D objects the game binds. A .shcd holds either stage; a pixel
+    // shader is told by its vtable, read off one of the renderer's package pixel shaders.
+    public static void CollectPostEffectPixelShaders(Dictionary<string, nint> into)
+    {
+        into.Clear();
+
+        var pixelShaderVtable = PixelShaderVtable();
+        var resources = FFXIVClientStructs.FFXIV.Client.System.Resource.ResourceManager.Instance();
+        if (pixelShaderVtable == 0 || resources == null || resources->ResourceGraph == null)
+            return;
+
+        ref var container = ref resources->ResourceGraph->GetContainer(FFXIVClientStructs.FFXIV.Client.System.Resource.ResourceCategory.Shader);
+        for (var i = 0; i < container.CategoryMaps.Length; i++)
+        {
+            var map = container[i];
+            if (map == null)
+                continue;
+
+            foreach (var outer in *map)
+            {
+                var inner = outer.Item2.Value;
+                if (inner == null)
+                    continue;
+
+                foreach (var pair in *inner)
+                {
+                    var handle = pair.Item2.Value;
+                    if (handle == null)
+                        continue;
+
+                    var name = handle->FileName.ToString();
+                    if (!name.StartsWith(PostEffectFolder, StringComparison.OrdinalIgnoreCase) || !name.EndsWith(".shcd", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var shader = ((FFXIVClientStructs.FFXIV.Client.System.Resource.Handle.ShaderCodeResourceHandle*)handle)->Shader;
+                    if (shader == null || *(nint*)shader != pixelShaderVtable)
+                        continue;
+
+                    var directX = (nint)((FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.PixelShader*)shader)->DirectXObject;
+                    if (directX != 0)
+                        into[name[PostEffectFolder.Length..^".shcd".Length]] = directX;
+                }
+            }
+        }
+    }
+
+    // Every pixel shader of the renderer's packages and of the loaded post effects, as the D3D object the game binds,
+    // named by the file it came from: "pointlighting.shpk ps 104", "Fog_GU.shcd". For a report.
+    public static Dictionary<nint, string> NamePixelShaders()
+    {
+        var names = new Dictionary<nint, string>();
+        var manager = RenderManager.Instance();
+        if (manager == null)
+            return names;
+
+        var handles = manager->ShaderManager.ShaderPackageResourceHandles;
+        for (var package = 0; package < handles.Length; package++)
+        {
+            var handle = handles[package].Value;
+            if (handle == null || handle->ShaderPackage == null)
+                continue;
+
+            var file = handle->FileName.ToString();
+            var slash = file.LastIndexOf('/');
+            file = slash >= 0 ? file[(slash + 1)..] : file;
+            ref var shaders = ref handle->ShaderPackage->PixelShaders.Vector;
+            var count = shaders.LongCount;
+            for (var i = 0L; i < count; i++)
+            {
+                var shader = shaders[i].Value;
+                if (shader != null && shader->DirectXObject != null)
+                    names[(nint)shader->DirectXObject] = $"{file} ps {i}";
+            }
+        }
+
+        var posts = new Dictionary<string, nint>(StringComparer.OrdinalIgnoreCase);
+        CollectPostEffectPixelShaders(posts);
+        foreach (var (name, shader) in posts)
+            names[shader] = $"{name}.shcd";
+
+        return names;
+    }
+
+    // The vtable every Kernel.PixelShader carries, read off the first pixel shader of the composite package.
+    private static nint PixelShaderVtable()
+    {
+        var handle = PackageHandle(GameShaderIdentity.BgComposite);
+        if (handle == null || handle->ShaderPackage == null)
+            return 0;
+
+        ref var shaders = ref handle->ShaderPackage->PixelShaders.Vector;
+        var count = shaders.LongCount;
+        for (var i = 0L; i < count; i++)
+        {
+            var shader = shaders[i].Value;
+            if (shader != null)
+                return *(nint*)shader;
+        }
+
+        return 0;
+    }
+
+    private static FFXIVClientStructs.FFXIV.Client.System.Resource.Handle.ShaderPackageResourceHandle* PackageHandle(int package)
+    {
+        var manager = RenderManager.Instance();
+        if (manager == null)
+            return null;
+
+        var handles = manager->ShaderManager.ShaderPackageResourceHandles;
+        return (uint)package < (uint)handles.Length ? handles[package].Value : null;
+    }
 }

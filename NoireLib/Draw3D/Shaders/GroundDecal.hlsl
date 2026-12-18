@@ -1,4 +1,6 @@
-// Projected decal (unit-box volume, CullFront, depth Disabled, Premultiplied). Variants: DECAL_TEXTURED.
+// Projected decal (unit-box volume, CullFront, depth Disabled, Premultiplied). Variants: DECAL_TEXTURED, GAME_LIT (lit by
+// replaying the game's lighting), DECAL_REPLAY (the G-buffer that replay lights), DECAL_GBUFFER (painted into the game's
+// albedo target before its lighting).
 #include "Common.hlsli"
 
 struct VsIn
@@ -15,12 +17,31 @@ float4 vs(VsIn v) : SV_Position
     return mul(wp, ViewProj);
 }
 
-// Ground is never cut.
-float CharacterMask(float3 wp, float2 uv)
+// Shading models 32 to 63 are characters.
+bool IsCharacterId(float4 normalId)
 {
-    if (CharacterStencil == 0u || ActorCount == 0u)
-        return 0.0;                                       // an unbound stencil reads 0
-    if (SceneStencilValue(uv) != CharacterStencil)
+    return (((uint)round(normalId.a * 255.0)) >> 5) == 1u;
+}
+
+// Whether a character covers this pixel. The replay and the injection read the shading model in the game's first
+// G-buffer target (AuxTex0); the scene pass reads the stencil value the frame ends with.
+bool CharacterAt(float4 svPos, float2 uv)
+{
+#if defined(DECAL_REPLAY)
+    uint gw, gh;
+    AuxTex0.GetDimensions(gw, gh);
+    return IsCharacterId(AuxTex0.Load(int3(int2((uv + DepthJitter.xy) * DepthUv.xy * float2(gw, gh)), 0)));
+#elif defined(DECAL_GBUFFER)
+    return IsCharacterId(AuxTex0.Load(int3(svPos.xy, 0)));
+#else
+    return CharacterStencil != 0u && SceneStencilValue(uv) == CharacterStencil;  // an unbound stencil reads 0
+#endif
+}
+
+// 1 on a character inside one of the decal's exclusion volumes. Ground is never cut.
+float CharacterMask(float3 wp, float4 svPos, float2 uv)
+{
+    if (ActorCount == 0u || !CharacterAt(svPos, uv))
         return 0.0;
 
     for (uint ai = 0; ai < ActorCount; ai++)
@@ -50,8 +71,11 @@ float PolygonDistance(float2 p, float2 v[6])
     return s * sqrt(d);
 }
 
-float4 ps(float4 svPos : SV_Position, out float outDepth : SV_Depth) : SV_Target
+// The decal at this pixel: colour, coverage and the surface's device depth. False where it paints nothing.
+bool DecalShade(float4 svPos, out float3 rgb, out float a, out float outDepth)
 {
+    rgb = float3(0, 0, 0);
+    a = 0.0;
     float2 uv  = DisplayUv(svPos);
     float w = SceneSurfaceW(uv);
     bool hasSurface = w < 1e29;
@@ -59,16 +83,16 @@ float4 ps(float4 svPos : SV_Position, out float outDepth : SV_Depth) : SV_Target
     outDepth = hasSurface ? DepthUv.z + DepthUv.w / max(w, 1e-6) : 0.0;
 
     // A zero return keeps fwidth() defined across the quad.
-    if (!hasSurface) return float4(0, 0, 0, 0);
+    if (!hasSurface) return false;
     float3 wp  = WorldFromDepth(uv, outDepth);
     float3 lp  = mul(float4(wp, 1.0), InvWorld).xyz;
-    if (any(abs(lp) > 0.5)) return float4(0, 0, 0, 0);
+    if (any(abs(lp) > 0.5)) return false;
 
     // The box orientation alone decides floor or wall.
     float2 p = lp.xz * 2.0;                              // edge at |p| = 1
     float vis = 1.0 - smoothstep(0.35, 0.5, abs(lp.y)) * Params1.w; // feather near the box top and bottom
 
-    vis *= 1.0 - CharacterMask(wp, uv);
+    vis *= 1.0 - CharacterMask(wp, svPos, uv);
 
     // HighestOnly: skip a surface more than DepthCal.w below the column's highest collision.
     if (Params2.x > 0.5 && DepthCal.w > 0.0)
@@ -76,14 +100,16 @@ float4 ps(float4 svPos : SV_Position, out float outDepth : SV_Depth) : SV_Target
         float groundY = WorldGroundHeight(wp);
         float boxTopY = Params2.y;
         if (groundY > -1e29 && groundY <= boxTopY + DepthCal.w && wp.y < groundY - DepthCal.w)
-            return float4(0, 0, 0, 0);
+            return false;
     }
 
 #ifdef DECAL_TEXTURED
     float4 t = BaseTex.Sample(BaseSamp, p * 0.5 + 0.5);
     float4 c0 = t * BaseColor;
     c0.a *= vis;
-    return float4(c0.rgb * c0.a, c0.a);
+    rgb = c0.rgb;
+    a = c0.a;
+    return true;
 #else
     float sd;
     int kind = (int)Params1.y;
@@ -125,8 +151,74 @@ float4 ps(float4 svPos : SV_Position, out float outDepth : SV_Depth) : SV_Target
     float fillA = BaseColor.a * fill * Params0.w;         // Params0.w = fill opacity
     float rimA  = rim.a * outline;
     float top   = max(fillA, rimA);
-    float a     = top * vis;
-    float3 rgb  = lerp(BaseColor.rgb, rim.rgb, top > 1e-6 ? rimA / top : 0.0);
-    return float4(rgb * a, a);
+    rgb = lerp(BaseColor.rgb, rim.rgb, top > 1e-6 ? rimA / top : 0.0);
+    a   = top * vis;
+    return true;
 #endif
 }
+
+#if defined(DECAL_REPLAY)
+// Our G-buffer for the game's lighting: the game's surface under the decal (AuxTex0 = its first G-buffer target,
+// AuxTex1 = its material target, copied as its geometry pass ended) with the decal's colour as albedo.
+struct DecalGBufferOut
+{
+    float4 normalId  : SV_Target0;
+    float4 material  : SV_Target1;
+    float4 albedo    : SV_Target2;
+    float4 misc      : SV_Target3;
+    float4 geoNormal : SV_Target4;
+    float  depth     : SV_Depth;
+};
+
+DecalGBufferOut ps(float4 svPos : SV_Position)
+{
+    float3 rgb;
+    float a;
+    float depth;
+    if (!DecalShade(svPos, rgb, a, depth) || a <= 1e-3)
+        discard;
+
+    // The copies share the game's jittered pixel grid with its depth.
+    uint gw, gh;
+    AuxTex0.GetDimensions(gw, gh);
+    int2 texel = int2((DisplayUv(svPos) + DepthJitter.xy) * DepthUv.xy * float2(gw, gh));
+    float4 normalId = AuxTex0.Load(int3(texel, 0));
+
+    DecalGBufferOut o;
+    o.normalId  = normalId;
+    o.material  = AuxTex1.Load(int3(texel, 0));
+    o.albedo    = float4(sqrt(SrgbToLinear(rgb)), 1.0);
+    o.misc      = float4(0.0, 0.0, 1.0, 1.0);
+    o.geoNormal = float4(normalId.rgb, 0.0);
+    o.depth     = depth;
+    return o;
+}
+#elif defined(DECAL_GBUFFER)
+// Painted into the game's albedo target, read back as the square root of linear light. AuxTex0 is the game's first
+// G-buffer target, bound while the decals draw.
+float4 ps(float4 svPos : SV_Position) : SV_Target
+{
+    float3 rgb;
+    float a;
+    float depth;
+    if (!DecalShade(svPos, rgb, a, depth))
+        return float4(0, 0, 0, 0);
+
+    return float4(sqrt(SrgbToLinear(rgb)), a);
+}
+#else
+float4 ps(float4 svPos : SV_Position, out float outDepth : SV_Depth) : SV_Target
+{
+    float3 rgb;
+    float a;
+    if (!DecalShade(svPos, rgb, a, outDepth))
+        return float4(0, 0, 0, 0);
+
+#ifdef GAME_LIT
+    // The game's lighting of the decal.
+    rgb = GameLitAt(svPos);
+#endif
+
+    return float4(rgb * a, a);
+}
+#endif

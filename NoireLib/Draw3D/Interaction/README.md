@@ -1,10 +1,12 @@
 ﻿# NoireInteract & NoireGizmo
 
-The interaction layer for [NoireDraw3D](../README.md). The renderer reads no input and only exposes `NoireDraw3D.Pick(screenPx)`. This layer reads the mouse on the UI thread, tracks gestures across frames, and raises **hover / click / drag** events on scene nodes and gizmos.
+The interaction layer for [NoireDraw3D](../README.md). The renderer reads no input and only exposes `NoireDraw3D.Pick(screenPx)` and `TryPickNearest`. This layer reads the mouse on the UI thread, tracks gestures across frames, and raises **hover / click / drag** events on scene nodes and gizmos.
 
 It is the only part of `Draw3D/` that touches ImGui. A contract test enforces it.
 
 **One front door.** Hover, click and selection live on `scene`, `node` and `editor`. The global input knobs are on **`NoireDraw3D.Interaction`**: gestures, obstacle occlusion, deselect rules, multi-select modifiers, debug, custom interactors. Each forwards to `NoireInteract`.
+
+**A group answers as one.** A pick lands on a mesh and walks up to the nearest `Interactable` node: the meshes of an imported model hover, click and select as the root that was made selectable, and the hover highlight tints them all. A descendant that is `Interactable` itself keeps its own events.
 
 ## The two problems it exists to solve
 

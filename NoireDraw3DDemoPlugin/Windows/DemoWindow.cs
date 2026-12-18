@@ -3,6 +3,9 @@ using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
+using NoireDraw3DDemoPlugin.Browser;
+using NoireDraw3DDemoPlugin.Services;
+using NoireDraw3DDemoPlugin.Remote;
 using NoireDraw3DDemoPlugin.Windows.Pages;
 using NoireLib.Draw3D;
 using System;
@@ -20,20 +23,28 @@ public sealed class DemoWindow : Window, IDisposable
 
     private readonly RendererPage rendererPage;
     private readonly ShowcasePage showcasePage = new();
-    private readonly ScenesPage scenesPage = new();
-    private readonly GameAssetsPage gameAssetsPage = new();
+    private readonly GameAssetService gameAssets = new();
+    private readonly ScenesPage scenesPage;
+    private readonly GameAssetsPage gameAssetsPage;
     private readonly DecalsPage decalsPage = new();
     private readonly NativeUiPage nativeUiPage = new();
     private readonly LightingPage lightingPage = new();
     private readonly InteractionPage interactionPage = new();
+    private readonly BrowserPage browserPage = new();
     private readonly DiagnosticsPage diagnosticsPage = new();
 #if DEBUG
     private readonly DebugPage debugPage = new();
 #endif
 
+    internal Draw3DDemoSnapshot GetRemoteSnapshot() => showcasePage.GetRemoteSnapshot();
+
+    internal void SetRemote(Draw3DDemoRemote remote) => showcasePage.SetRemote(remote);
+
     public DemoWindow() : base("NoireLib Draw3D Demo###noire3ddemo")
     {
         rendererPage = new RendererPage(shell);
+        scenesPage = new ScenesPage(gameAssets);
+        gameAssetsPage = new GameAssetsPage(gameAssets, scenesPage.SpawnTarget);
 
         SizeConstraints = new WindowSizeConstraints
         {
@@ -52,6 +63,9 @@ public sealed class DemoWindow : Window, IDisposable
     public override void Draw()
     {
         using var style = Ui.Style();
+
+        // Spawns finish and looks apply whichever page is open.
+        gameAssets.Update();
 
         DrawStatusStrip();
         ImGui.Separator();
@@ -227,6 +241,7 @@ public sealed class DemoWindow : Window, IDisposable
             case DemoPage.NativeUi: nativeUiPage.Draw(); break;
             case DemoPage.Lighting: lightingPage.Draw(); break;
             case DemoPage.Interaction: interactionPage.Draw(); break;
+            case DemoPage.Browser: browserPage.Draw(); break;
             case DemoPage.Diagnostics: diagnosticsPage.Draw(); break;
 #if DEBUG
             case DemoPage.Debug: debugPage.Draw(); break;
@@ -237,8 +252,10 @@ public sealed class DemoWindow : Window, IDisposable
     public void Dispose()
     {
         showcasePage.Dispose();
+        lightingPage.Dispose();
         scenesPage.Dispose();
-        gameAssetsPage.Dispose();
+        gameAssets.Dispose();
+        browserPage.Dispose();
         diagnosticsPage.Dispose();
     }
 }

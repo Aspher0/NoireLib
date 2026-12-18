@@ -7,8 +7,14 @@ using NoireLib;
 using NoireLib.Draw3D.Enums;
 using NoireLib.Draw3D.Interaction;
 using NoireLib.Draw3D.Scene;
+using NoireLib.Draw3D.Text;
+using NoireLib.Helpers;
+using NoireLib.UI;
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Numerics;
+using System.Threading.Tasks;
 
 namespace NoireDraw3DDemoPlugin.Windows.Pages;
 
@@ -22,17 +28,44 @@ public sealed class ScenesPage : IDisposable
 
     private readonly SceneSpawnService spawnService = new();
     private readonly NodeInspector inspector = new();
+    private readonly GameAssetService gameAssets;
+
+    // The game's furnishing catalogs and the current zone's placed models, read once off the draw thread.
+    private Task<IReadOnlyList<HousingFurnishing>>? indoorLoad;
+    private Task<IReadOnlyList<HousingFurnishing>>? outdoorLoad;
+    private Task<IReadOnlyList<string>>? zoneLoad;
+    private uint zoneTerritory = uint.MaxValue;
+    private NoireComboBox<HousingFurnishing>? indoorCombo;
+    private NoireComboBox<HousingFurnishing>? outdoorCombo;
+    private NoireComboBox<string>? zoneCombo;
 
     private DemoScene? open;        // never null once EnsureMainScene has run
     private SceneNode? inspected;   // follows the scene's primary selection
     private int sceneIdx;
+    private int listAnchor = -1;    // where a shift-click range starts in the object list
 
     private Vector4 selectionOutlineColor = new(1f, 0.85f, 0.2f, 1f);
+
+    internal ScenesPage(GameAssetService gameAssets)
+    {
+        this.gameAssets = gameAssets;
+        inspector.GameAssets = gameAssets;
+    }
+
+    // Where game assets spawn from any page: the open scene, or the main one.
+    internal DemoScene SpawnTarget()
+    {
+        spawnService.EnsureMainScene();
+        return open is { Scene.IsDisposed: false } demo ? demo : spawnService.Scenes[0];
+    }
 
     public void Draw()
     {
         spawnService.EnsureMainScene();
         spawnService.PruneDisposedScenes(ref open, ref inspected);
+
+        if (gameAssets.TakeSpawned() is { Root: { IsDestroyed: false } spawnedRoot })
+            inspected = spawnedRoot;
 
         if (open is null or { Scene.IsDisposed: true })
             OpenScene(spawnService.Scenes[0]);
@@ -174,8 +207,9 @@ public sealed class ScenesPage : IDisposable
 
         if (inspected is { IsDestroyed: false } target && ReferenceEquals(target.Scene, demo.Scene))
         {
+            var index = IndexOf(demo, target);
             if (!inspector.Draw(demo, target))
-                inspected = null;
+                SelectAfterRemoval(demo, index);
 
             return;
         }
@@ -187,6 +221,20 @@ public sealed class ScenesPage : IDisposable
     {
         using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudGrey3))
             ImGui.TextUnformatted($"OBJECTS ({demo.Nodes.Count})");
+        if (ImGui.IsItemHovered())
+            Ui.Tooltip("Ctrl-click adds or removes an object, shift-click selects a range.");
+
+        var selectedCount = demo.Selection.Count;
+        if (selectedCount > 1)
+        {
+            ImGui.SameLine();
+            using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudRed))
+            {
+                if (Ui.SmallButton($"Destroy {selectedCount}"))
+                    DestroySelected(demo);
+            }
+        }
+
         ImGui.Separator();
 
         if (demo.Nodes.Count == 0)
@@ -195,6 +243,7 @@ public sealed class ScenesPage : IDisposable
             return;
         }
 
+        var io = ImGui.GetIO();
         for (var i = 0; i < demo.Nodes.Count; i++)
         {
             var node = demo.Nodes[i];
@@ -202,12 +251,81 @@ public sealed class ScenesPage : IDisposable
 
             // The tint marks the scene selection. The highlight tracks the inspector target.
             using var color = ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.ParsedGold, selected);
-            if (ImGui.Selectable($"{node.Name ?? "(unnamed)"}##node{i}", ReferenceEquals(inspected, node)))
+            if (!ImGui.Selectable($"{node.Name ?? "(unnamed)"}##node{i}", ReferenceEquals(inspected, node)))
+                continue;
+
+            if (io.KeyShift && listAnchor >= 0 && listAnchor < demo.Nodes.Count)
             {
+                if (!io.KeyCtrl)
+                    demo.Selection.Clear();
+
+                var (from, to) = listAnchor <= i ? (listAnchor, i) : (i, listAnchor);
+                for (var j = from; j <= to; j++)
+                    demo.Selection.Add(demo.Nodes[j]);
+
+                // The clicked one stays primary.
+                demo.Selection.Pick(node, SelectionModifiers.Add);
                 inspected = node;
+            }
+            else if (io.KeyCtrl)
+            {
+                demo.Selection.Pick(node, SelectionModifiers.Toggle);
+                inspected = demo.Selection.Contains(node) ? node : demo.Selection.Primary;
+                listAnchor = i;
+            }
+            else
+            {
                 demo.Selection.SetSingle(node);
+                inspected = node;
+                listAnchor = i;
             }
         }
+    }
+
+    private static int IndexOf(DemoScene demo, SceneNode node)
+    {
+        for (var i = 0; i < demo.Nodes.Count; i++)
+        {
+            if (ReferenceEquals(demo.Nodes[i], node))
+                return i;
+        }
+
+        return -1;
+    }
+
+    private void DestroySelected(DemoScene demo)
+    {
+        var first = int.MaxValue;
+        var doomed = new List<SceneNode>(demo.Selection.Nodes);
+        foreach (var node in doomed)
+        {
+            var index = IndexOf(demo, node);
+            if (index < 0)
+                continue;
+
+            first = Math.Min(first, index);
+            demo.DestroyNode(node);
+        }
+
+        SelectAfterRemoval(demo, first == int.MaxValue ? -1 : first);
+    }
+
+    // The object that took the removed one's place in the list, or the one before it at the end, so Destroy can be
+    // pressed again and again.
+    private void SelectAfterRemoval(DemoScene demo, int index)
+    {
+        demo.PruneDestroyed();
+        if (index < 0 || demo.Nodes.Count == 0)
+        {
+            inspected = null;
+            listAnchor = -1;
+            return;
+        }
+
+        var next = Math.Min(index, demo.Nodes.Count - 1);
+        inspected = demo.Nodes[next];
+        demo.Selection.SetSingle(inspected);
+        listAnchor = next;
     }
 
     private void DrawSpawn(DemoScene demo)
@@ -230,6 +348,35 @@ public sealed class ScenesPage : IDisposable
         ImGui.SameLine(); if (Ui.Button("Disc")) inspected = spawnService.SpawnPrimitive(demo, SceneSpawnService.Primitive.Disc);
         ImGui.SameLine(); if (Ui.Button("Ring")) inspected = spawnService.SpawnPrimitive(demo, SceneSpawnService.Primitive.Ring);
         ImGui.SameLine(); if (Ui.Button("Arrow")) inspected = spawnService.SpawnPrimitive(demo, SceneSpawnService.Primitive.Arrow);
+        ImGui.SameLine(); if (Ui.Button("Light")) inspected = spawnService.SpawnLight(demo);
+
+        Ui.Section("Text");
+        using (Ui.Form("scenes.text"))
+        {
+            Ui.Text("Text", () => spawnService.TextValue, v => spawnService.TextValue = v, "Hello", 256,
+                "What is written. \\n breaks the line.");
+            TextStyleRows(() => spawnService.TextStyle, v => spawnService.TextStyle = v);
+        }
+
+        Ui.Gap();
+        if (Ui.Button("Spawn text", new Vector2(160f * Ui.Scale, 0f)))
+            inspected = spawnService.SpawnText(demo);
+
+        Ui.Gap();
+        using (Ui.Form("scenes.fly"))
+        {
+            Ui.Slider("Fly duration (s)", () => spawnService.FlyDuration, v => spawnService.FlyDuration = v, 0.2f, 6f);
+            Ui.Drag3("Fly velocity", () => spawnService.FlyVelocity, v => spawnService.FlyVelocity = v, 0.05f,
+                hint: "World units per second.");
+            Ui.Drag3("Fly gravity", () => spawnService.FlyGravity, v => spawnService.FlyGravity = v, 0.05f,
+                hint: "A downward one bends the path into an arc.");
+            Ui.Slider("Pop scale", () => spawnService.FlyPop, v => spawnService.FlyPop = v, 1f, 3f,
+                "The scale it appears at before settling.");
+        }
+
+        Ui.Gap();
+        if (Ui.Button("Spawn fly text", new Vector2(160f * Ui.Scale, 0f)))
+            spawnService.SpawnFlyText(demo);
 
         Ui.Section("Decal");
         Ui.Note("A box whose volume the shape is painted inside, projected onto whatever the depth buffer says is there.");
@@ -262,6 +409,146 @@ public sealed class ScenesPage : IDisposable
             inspected = spawnService.SpawnDecal(demo);
         if (ImGui.IsItemHovered())
             Ui.Tooltip("Spawns it where you stand, already excluding characters and NPCs from being painted over.");
+
+        DrawGameObjects(demo);
+    }
+
+    private void DrawGameObjects(DemoScene demo)
+    {
+        Ui.Section("Game objects");
+        Ui.Note("Models from the game archives, one object each with its own look in the inspector. Load options are on the Game Assets page.");
+        Ui.Gap();
+
+        EnsureCatalogs();
+        using (Ui.Form("scenes.game"))
+        {
+            DrawFurnishings("Indoor furnishing", indoorCombo, "Every interior furnishing, by item name.");
+            DrawFurnishings("Outdoor furnishing", outdoorCombo, "Every yard item, by item name.");
+
+            Ui.Row("This zone", "Every model and shared group this zone's level files place.");
+            if (zoneCombo is null)
+                Ui.Note(zoneLoad is { IsCompleted: false } ? "Reading the zone..." : "No level files for this zone.");
+            else if (zoneCombo.Draw() && zoneCombo.SelectedItem is { } zonePath)
+            {
+                gameAssets.ModelPath = zonePath;
+                gameAssets.ModelLabel = Path.GetFileNameWithoutExtension(zonePath);
+            }
+
+            Ui.Text("Game path", () => gameAssets.ModelPath, v => { gameAssets.ModelPath = v; gameAssets.ModelLabel = string.Empty; }, string.Empty, 512,
+                "Archive path of a model (.mdl), a scene (.sgb) or a level file (.lgb).");
+        }
+
+        Ui.Gap();
+        using (Ui.Disabled(gameAssets.Loading || gameAssets.ModelPath.Length == 0))
+        {
+            if (Ui.Button(gameAssets.Loading ? "Loading..." : "Spawn game object", new Vector2(220f * Ui.Scale, 0f)))
+                gameAssets.BeginLoad(demo);
+        }
+
+        if (gameAssets.Status.Length == 0)
+            return;
+
+        Ui.Gap();
+        if (gameAssets.Failed)
+            Ui.Callout(gameAssets.Status, ImGuiColors.DalamudRed);
+        else
+            Ui.Status(gameAssets.Status);
+    }
+
+    private void DrawFurnishings(string label, NoireComboBox<HousingFurnishing>? combo, string hint)
+    {
+        Ui.Row(label, hint);
+        if (combo is null)
+        {
+            Ui.Note("Reading the catalog...");
+            return;
+        }
+
+        if (combo.Draw() && combo.SelectedItem is { } item)
+        {
+            gameAssets.ModelPath = item.ScenePath;
+            gameAssets.ModelLabel = item.Name;
+        }
+    }
+
+    private void EnsureCatalogs()
+    {
+        indoorLoad ??= Task.Run(() => HousingHelper.ReadFurnishings(outdoor: false));
+        outdoorLoad ??= Task.Run(() => HousingHelper.ReadFurnishings(outdoor: true));
+        if (indoorCombo is null && indoorLoad.IsCompletedSuccessfully)
+            indoorCombo = FurnishingCombo("scenes.game.indoor", indoorLoad.Result);
+        if (outdoorCombo is null && outdoorLoad.IsCompletedSuccessfully)
+            outdoorCombo = FurnishingCombo("scenes.game.outdoor", outdoorLoad.Result);
+
+        var territory = (uint)NoireService.ClientState.TerritoryType;
+        if (territory != zoneTerritory)
+        {
+            zoneTerritory = territory;
+            zoneCombo = null;
+            zoneLoad = Task.Run(() => LevelFileHelper.ReadPlacedAssets(territory));
+        }
+
+        if (zoneCombo is null && zoneLoad is { IsCompletedSuccessfully: true } && zoneLoad.Result.Count > 0)
+        {
+            zoneCombo = new NoireComboBox<string>("scenes.game.zone", zoneLoad.Result, static path => path)
+            {
+                FilterEnabled = true,
+                PreviewPlaceholder = $"{zoneLoad.Result.Count} models and groups...",
+            };
+        }
+    }
+
+    private static NoireComboBox<HousingFurnishing> FurnishingCombo(string id, IReadOnlyList<HousingFurnishing> items)
+        => new(id, items, static item => item.Name)
+        {
+            FilterEnabled = true,
+            PreviewPlaceholder = $"{items.Count} items...",
+        };
+
+    private static readonly Dictionary<string, NoireLib.UI.NoireFont> Faces = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<NoireLib.UI.NoireFont, string> FacePaths = new();
+
+    // One face per file, whatever the number of texts drawn with it.
+    private static NoireLib.UI.NoireFont? FaceOf(string path)
+    {
+        path = path.Trim().Trim('"');
+        if (path.Length == 0 || !System.IO.File.Exists(path))
+            return null;
+
+        if (!Faces.TryGetValue(path, out var face))
+        {
+            face = NoireLib.UI.NoireFont.FromFile(path);
+            Faces[path] = face;
+            FacePaths[face] = path;
+        }
+
+        return face;
+    }
+
+    // Shared with the inspector: every row reads and writes the style it is handed.
+    internal static void TextStyleRows(Func<WorldTextStyle> get, Action<WorldTextStyle> set)
+    {
+        Ui.Enum("Font", () => get().Font, v => set(get() with { Font = v }),
+            "Dalamud: the interface font at its own size. Sharp: Dalamud's face built at several sizes, never drawn larger than built.");
+        Ui.Text("Face file", () => get().Face is { } face && FacePaths.TryGetValue(face, out var path) ? path : string.Empty,
+            v => set(get() with { Face = FaceOf(v) }), "C:\\fonts\\face.ttf", 260,
+            "A .ttf or .otf of your own, built at several sizes and cached on disk. Takes over from the font above. Empty for none.");
+        Ui.Slider("Size (m)", () => get().Size, v => set(get() with { Size = v }), 0.05f, 5f,
+            "Height of one line in the world. Ignored while the screen size is set.");
+        Ui.Slider("Screen size (px)", () => get().ScreenPixels, v => set(get() with { ScreenPixels = v }), 0f, 120f,
+            "Height of one line on screen, whatever the distance. 0 uses the size above.");
+        Ui.Enum("Facing", () => get().Facing, v => set(get() with { Facing = v }),
+            "Camera: turned to the camera. CameraUpright: turned about the vertical axis only. World: the object's own rotation.");
+        Ui.Enum("Align", () => get().Align, v => set(get() with { Align = v }));
+        Ui.Color4("Color", () => get().Color, v => set(get() with { Color = v }));
+        Ui.Color4("Outline color", () => get().OutlineColor, v => set(get() with { OutlineColor = v }), "Alpha 0 draws none.");
+        Ui.Slider("Outline width", () => get().OutlineWidth, v => set(get() with { OutlineWidth = v }), 0f, 0.2f,
+            "As a share of the line height.");
+        Ui.Color4("Shadow color", () => get().ShadowColor, v => set(get() with { ShadowColor = v }), "Alpha 0 draws none.");
+        Ui.Toggle("Hidden by the world", () => get().Occluded, v => set(get() with { Occluded = v }),
+            "Off, the text shows through everything.");
+        Ui.Slider("Hidden opacity", () => get().OccludedAlpha, v => set(get() with { OccludedAlpha = v }), 0f, 1f,
+            "How much of the text still shows where the world hides it.");
     }
 
     private void DrawEditor(SceneEditor editor)
@@ -347,6 +634,8 @@ public sealed class ScenesPage : IDisposable
                 "Off by default. FFXIV-derived exports use this channel for shader masks.");
             Ui.Toggle("Generate LODs", () => spawnService.ModelGenerateLods, v => spawnService.ModelGenerateLods = v,
                 "Builds coarser levels for large primitives at import, drawn as they shrink on screen. The lever for many copies of a heavy model.");
+            Ui.Int("Copies", () => spawnService.ModelCopies, v => spawnService.ModelCopies = Math.Clamp(v, 1, 1000),
+                "How many to place, in a grid. They share one set of meshes and textures and batch into the same draw calls.");
         }
 
         Ui.Gap();

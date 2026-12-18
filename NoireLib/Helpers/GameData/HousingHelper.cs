@@ -9,7 +9,7 @@ using Lumina.Excel.Sheets;
 namespace NoireLib.Helpers;
 
 /// <summary>
-/// Residential housing from the game's own data: interior territories and their kinds, plot and apartment entrances, interior names and doors, and the character's own addresses.<br/>
+/// Residential housing from the game's own data: interior territories and their kinds, plot and apartment entrances, interior names and doors, the furnishings the game can place, and the character's own addresses.<br/>
 /// A missing sheet yields an empty result.
 /// </summary>
 public static unsafe partial class HousingHelper
@@ -570,7 +570,11 @@ public static unsafe partial class HousingHelper
             if (manager == null || manager->IsOutside())
                 return HousingAddress.None;
 
+            // A workshop leaves the indoor id unset. Only the current house id names its estate there.
             var house = manager->GetCurrentIndoorHouseId();
+            if (!IsOwnedHouse(house) && manager->IsInWorkshop())
+                house = manager->GetCurrentHouseId();
+
             if (!IsOwnedHouse(house))
                 return HousingAddress.None;
 

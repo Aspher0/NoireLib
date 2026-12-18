@@ -25,6 +25,19 @@ public sealed record Material
     /// <summary>Which triangle faces are rasterized.</summary>
     public CullMode Cull { get; init; } = CullMode.Back;
 
+    /// <summary>
+    /// Which lights shade this material. Null follows <see cref="Draw3DLighting.Source"/>, or
+    /// <see cref="Draw3DLighting.GameAssetSource"/> for a material loaded from the game. Set to one of the game's sources,
+    /// it also lights an <see cref="MaterialDomain.Unlit"/> material.
+    /// </summary>
+    public LightingSource? LightingSource { get; init; }
+
+    /// <summary>
+    /// Whether meshes with this material cast shadows into the game's shadow maps, onto the world and onto each other.
+    /// Null casts when the material is opaque and not on <see cref="Enums.LightingSource.Own"/>.
+    /// </summary>
+    public bool? CastShadows { get; init; }
+
     /// <summary>Base color multiplier in straight alpha.</summary>
     public Vector4 Color { get; init; } = new(1f, 1f, 1f, 1f);
 
@@ -39,6 +52,30 @@ public sealed record Material
 
     /// <summary>Soft-edge width in world units where the material meets world geometry (0 for a hard edge). Ignored by <see cref="BlendMode.Opaque"/>.</summary>
     public float DepthFade { get; init; }
+
+    /// <summary>Opacity kept where the game world hides the material, from 0 (hidden, the default) to 1 (as if nothing were in front). Ignored by <see cref="MaterialDomain.GroundDecal"/>.</summary>
+    public float OccludedAlpha { get; init; }
+
+    /// <summary>How far behind a game surface the material still counts as in front of it, in world units. Stops a shape resting on uneven ground from flickering against it.</summary>
+    public float OcclusionTolerance { get; init; }
+
+    /// <summary>Distance from the camera, in world units, at which the hidden part starts to fade out of <see cref="OccludedAlpha"/>. No fade unless <see cref="OccludedFadeEnd"/> is larger.</summary>
+    public float OccludedFadeStart { get; init; }
+
+    /// <summary>Distance from the camera, in world units, at which the hidden part is gone.</summary>
+    public float OccludedFadeEnd { get; init; }
+
+    /// <summary>Depth behind the surface hiding it, in world units, at which the hidden part starts to fade out. No fade unless <see cref="OccludedDepthFadeEnd"/> is larger.</summary>
+    public float OccludedDepthFadeStart { get; init; }
+
+    /// <summary>Depth behind the surface hiding it, in world units, at which the hidden part is gone.</summary>
+    public float OccludedDepthFadeEnd { get; init; }
+
+    /// <summary>Distance from the camera, in world units, at which the material starts to fade out. No fade unless <see cref="FadeEnd"/> is larger.</summary>
+    public float FadeStart { get; init; }
+
+    /// <summary>Distance from the camera, in world units, at which the material is fully faded out. An object wholly past it is not drawn.</summary>
+    public float FadeEnd { get; init; }
 
     /// <summary><see cref="MaterialDomain.GroundDecal"/> only: the projected footprint shape.</summary>
     public DecalShape Shape { get; init; } = DecalShape.Circle;

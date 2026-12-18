@@ -8,7 +8,10 @@ public sealed partial class SceneNode
 {
     private bool interactable;
 
-    /// <summary>Whether this node responds to the pointer and can be picked, starting <see cref="NoireInteract"/> when set.</summary>
+    /// <summary>
+    /// Whether this node responds to the pointer and can be picked, starting <see cref="NoireInteract"/> when set.
+    /// Its descendants answer as this node unless they are interactable themselves.
+    /// </summary>
     public bool Interactable
     {
         get => interactable;
@@ -94,6 +97,22 @@ public sealed partial class SceneNode
     // A double apply would compound the tint.
     private bool hoverHighlightActive;
 
+    // Set on every node of the subtree the highlight tinted.
+    private bool hoverTinted;
+
+    // The nearest node, this one included, that answers the pointer for this node. A mesh under an
+    // interactable group hovers, clicks and selects as the group.
+    internal SceneNode? ResolveInteractionOwner()
+    {
+        for (var walk = this; walk != null; walk = walk.parent)
+        {
+            if (walk.interactable && walk.Visible && !walk.Destroyed)
+                return walk;
+        }
+
+        return null;
+    }
+
     /// <summary>Opts the node into pointer interaction with a hover highlight but without selection. Fluent.</summary>
     /// <param name="hover">Tint transform applied while hovered, or null for <see cref="DefaultHoverHighlight"/>.</param>
     /// <returns>This node.</returns>
@@ -127,12 +146,12 @@ public sealed partial class SceneNode
 
     internal void ApplyHoverHighlight()
     {
-        if (hoverHighlight is not { } transform || hoverHighlightActive || Renderer is not { } renderer)
+        if (hoverHighlight is not { } transform || hoverHighlightActive)
             return;
 
-        hoverRestTint = renderer.Tint;
         hoverHighlightActive = true;
-        renderer.Tint = transform(hoverRestTint);
+        lock (Scene3D.GraphLock)
+            TintSubtree(transform);
     }
 
     internal void RemoveHoverHighlight()
@@ -141,8 +160,41 @@ public sealed partial class SceneNode
             return;
 
         hoverHighlightActive = false;
-        if (Renderer is { } renderer)
-            renderer.Tint = hoverRestTint;
+        lock (Scene3D.GraphLock)
+            RestoreSubtree();
+    }
+
+    // Stops at a descendant that answers the pointer itself.
+    private void TintSubtree(Func<Vector4, Vector4> transform)
+    {
+        if (Renderer is { } renderer && !hoverTinted)
+        {
+            hoverRestTint = renderer.Tint;
+            hoverTinted = true;
+            renderer.Tint = transform(hoverRestTint);
+        }
+
+        foreach (var child in Children)
+        {
+            if (!child.interactable)
+                child.TintSubtree(transform);
+        }
+    }
+
+    private void RestoreSubtree()
+    {
+        if (hoverTinted)
+        {
+            hoverTinted = false;
+            if (Renderer is { } renderer)
+                renderer.Tint = hoverRestTint;
+        }
+
+        foreach (var child in Children)
+        {
+            if (!child.interactable)
+                child.RestoreSubtree();
+        }
     }
 
     private void ReleaseInteraction()

@@ -19,8 +19,8 @@ public class Draw3DTranslucentOcclusionTests
     private const nint Opaque = 0x2000;
 
     [Fact]
-    public void Renderer_DefaultsTo_SeeThrough()
-        => NoireDraw3D.TranslucentOcclusion.Should().Be(TranslucentOcclusion.SeeThrough);
+    public void Renderer_DefaultsTo_SeeThroughWater()
+        => NoireDraw3D.TranslucentOcclusion.Should().Be(TranslucentOcclusion.SeeThroughWater);
 
     [Fact]
     public void Material_And_ImShapeStyle_FollowTheRendererByDefault()
@@ -36,9 +36,10 @@ public class Draw3DTranslucentOcclusionTests
         var mat = Data(null);
         bool wanted = false, used = false;
 
-        var srv = ScenePass.OcclusionSrv(in mat, TranslucentOcclusion.SeeThrough, Full, Opaque, ref wanted, ref used);
+        var srv = ScenePass.OcclusionSrv(in mat, TranslucentOcclusion.SeeThrough, Full, Opaque, ref wanted, ref used, out var water);
 
         srv.Should().Be(Opaque);
+        water.Should().Be(Opaque);
         wanted.Should().BeTrue();
         used.Should().BeTrue();
     }
@@ -49,9 +50,10 @@ public class Draw3DTranslucentOcclusionTests
         var mat = Data(null);
         bool wanted = false, used = false;
 
-        var srv = ScenePass.OcclusionSrv(in mat, TranslucentOcclusion.SeeThrough, Full, 0, ref wanted, ref used);
+        var srv = ScenePass.OcclusionSrv(in mat, TranslucentOcclusion.SeeThrough, Full, 0, ref wanted, ref used, out var water);
 
         srv.Should().Be(Full);
+        water.Should().Be(Full);
         wanted.Should().BeTrue("the request is what arms the snapshot for the next frames");
         used.Should().BeFalse();
     }
@@ -62,10 +64,39 @@ public class Draw3DTranslucentOcclusionTests
         var mat = Data(null);
         bool wanted = false, used = false;
 
-        var srv = ScenePass.OcclusionSrv(in mat, TranslucentOcclusion.Occlude, Full, Opaque, ref wanted, ref used);
+        var srv = ScenePass.OcclusionSrv(in mat, TranslucentOcclusion.Occlude, Full, Opaque, ref wanted, ref used, out var water);
 
         srv.Should().Be(Full);
+        water.Should().Be(Full);
         wanted.Should().BeFalse();
+        used.Should().BeFalse();
+    }
+
+    [Fact]
+    public void SeeThroughWater_ReadsTheFullDepth_AndTheSnapshotOnWater()
+    {
+        var mat = Data(null);
+        bool wanted = false, used = false;
+
+        var srv = ScenePass.OcclusionSrv(in mat, TranslucentOcclusion.SeeThroughWater, Full, Opaque, ref wanted, ref used, out var water);
+
+        srv.Should().Be(Full);
+        water.Should().Be(Opaque);
+        wanted.Should().BeTrue();
+        used.Should().BeTrue();
+    }
+
+    [Fact]
+    public void SeeThroughWater_WithoutSnapshot_IsOcclude_AndAsksForOne()
+    {
+        var mat = Data(null);
+        bool wanted = false, used = false;
+
+        var srv = ScenePass.OcclusionSrv(in mat, TranslucentOcclusion.SeeThroughWater, Full, 0, ref wanted, ref used, out var water);
+
+        srv.Should().Be(Full);
+        water.Should().Be(Full);
+        wanted.Should().BeTrue();
         used.Should().BeFalse();
     }
 
@@ -77,7 +108,7 @@ public class Draw3DTranslucentOcclusionTests
         var mat = Data(material);
         bool wanted = false, used = false;
 
-        var srv = ScenePass.OcclusionSrv(in mat, renderer, Full, Opaque, ref wanted, ref used);
+        var srv = ScenePass.OcclusionSrv(in mat, renderer, Full, Opaque, ref wanted, ref used, out _);
 
         srv.Should().Be(expectSnapshot ? Opaque : Full);
     }
@@ -88,7 +119,7 @@ public class Draw3DTranslucentOcclusionTests
         var mat = Data(null);
         bool wanted = false, used = false;
 
-        var srv = ScenePass.OcclusionSrv(in mat, TranslucentOcclusion.SeeThrough, 0, Opaque, ref wanted, ref used);
+        var srv = ScenePass.OcclusionSrv(in mat, TranslucentOcclusion.SeeThrough, 0, Opaque, ref wanted, ref used, out _);
 
         srv.Should().Be((nint)0, "a snapshot never stands in for a frame whose game depth is unreadable");
         used.Should().BeFalse();

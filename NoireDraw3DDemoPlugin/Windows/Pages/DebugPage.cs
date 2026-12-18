@@ -104,7 +104,10 @@ internal sealed class DebugPage
         ProbeButton("Stencil overlay", "stencil", "Logs the game stencil values in view until toggled off.");
         ProbeButton("Wireframe", "wire", "Draws this renderer's geometry as wireframe.");
         ProbeButton("GPU camera", "gpucam", "Switches between the captured camera constants and the control's view-projection.");
-        ProbeButton("Stats", "stats", "Prints the renderer's counters.");
+        ProbeButton("Stats", "stats", "Prints the renderer counters, including retained casters and native shadow draws.");
+        ProbeButton("Game light replay", "gamelight", "Prints the game-light capture state and logs every replayed draw of the next frame.");
+        Ui.Toggle("Replay game lights", static () => NoireDraw3D.Diagnostics.GameLighting, static v => NoireDraw3D.Diagnostics.GameLighting = v,
+            "Off, materials asking for the game's lights keep Draw3D's own.");
     }
 
     private static void ProbeButton(string label, string command, string description)

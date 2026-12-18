@@ -72,4 +72,29 @@ public static unsafe class QuestHelper
             return new QuestProgress(completed, accepted, sequence);
         }, QuestProgress.Empty) ?? QuestProgress.Empty;
     }
+
+    /// <summary>
+    /// Whether the character has completed at least one quest of any kind. False for a character still loading, whose
+    /// completion flags are not filled yet.
+    /// </summary>
+    /// <returns>True once any quest reads as complete.</returns>
+    public static bool HasCompletedAnyQuest()
+    {
+        if (!CharacterHelper.IsStateReady)
+            return false;
+
+        return SafeExecutor.ExecuteSafely(static () =>
+        {
+            if (ExcelSheetHelper.GetSheet<Lumina.Excel.Sheets.Quest>() is not { } sheet)
+                return false;
+
+            foreach (var row in sheet)
+            {
+                if (row.RowId != 0 && QuestManager.IsQuestComplete(row.RowId))
+                    return true;
+            }
+
+            return false;
+        }, false);
+    }
 }

@@ -137,7 +137,7 @@ The client names one surface and holds a transport default:
 
 ```csharp
 using var auto   = new NoireRemoteClient("MyApi");                                 // per call
-using var http   = new NoireRemoteClient("MyApi", NoireRemoteTransport.Http);      // nothing stays open
+using var http   = new NoireRemoteClient("MyApi", NoireRemoteTransport.Http);      // a connection reused while calls follow
 using var socket = new NoireRemoteClient("MyApi", NoireRemoteTransport.Websocket); // one connection, kept
 ```
 

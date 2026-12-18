@@ -111,7 +111,7 @@ public sealed class NoireRemoteApi
     /// <exception cref="NoireRemoteRemoteException">If the member threw.</exception>
     public async Task<TResult> CallAsync<TResult>(string member, object? args = null, CancellationToken cancellationToken = default)
     {
-        var envelope = await PostAsync(member, args, null, cancellationToken).ConfigureAwait(false);
+        var envelope = await PostAsync(member, args, null, null, cancellationToken).ConfigureAwait(false);
         return envelope.ResultAs<TResult>()!;
     }
 
@@ -123,7 +123,27 @@ public sealed class NoireRemoteApi
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <returns>A task that completes when the member has finished.</returns>
     public async Task CallAsync(string member, object? args = null, CancellationToken cancellationToken = default)
-        => await PostAsync(member, args, null, cancellationToken).ConfigureAwait(false);
+        => await PostAsync(member, args, null, null, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Calls a member that may take longer, or must take less, than <see cref="NoireRemoteClientOptions.CallTimeout"/>, and
+    /// returns its result.
+    /// </summary>
+    /// <typeparam name="TResult">The type the member's return value converts into.</typeparam>
+    /// <param name="member">The member name.</param>
+    /// <param name="args">The arguments, as an anonymous object keyed by parameter name, a dictionary, or an array in declaration order. Null means none.</param>
+    /// <param name="timeout">How long the member may run on the listener, which the wait for its answer follows.</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    /// <returns>The converted result.</returns>
+    /// <exception cref="NoireRemoteNotFoundException">If no live instance publishes the endpoint, or the member does not exist.</exception>
+    /// <exception cref="NoireRemoteAmbiguousEndpointException">If several instances publish it and none was named.</exception>
+    /// <exception cref="NoireRemoteRemoteException">If the member threw.</exception>
+    /// <exception cref="NoireRemoteTimeoutException">If no answer came within the timeout.</exception>
+    public async Task<TResult> CallAsync<TResult>(string member, object? args, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        var envelope = await PostAsync(member, args, null, timeout, cancellationToken).ConfigureAwait(false);
+        return envelope.ResultAs<TResult>()!;
+    }
 
     /// <summary>
     /// Calls a member and blocks until it answers. Blocking is safe only at a console entry point.
@@ -265,36 +285,37 @@ public sealed class NoireRemoteApi
 
     internal Func<NoireRemoteInstance, bool>? Filter => filter;
 
-    private async Task<NoireRemoteEnvelope> PostAsync(string member, object? args, string? mode, CancellationToken cancellationToken)
+    private async Task<NoireRemoteEnvelope> PostAsync(string member, object? args, string? mode, TimeSpan? timeout, CancellationToken cancellationToken)
     {
         var instance = Resolve();
 
         try
         {
-            return await PostToAsync(instance, member, args, mode, cancellationToken).ConfigureAwait(false);
+            return await PostToAsync(instance, member, args, mode, cancellationToken, timeout).ConfigureAwait(false);
         }
         catch (NoireRemoteUnauthorizedException) when (bound == null && NoireRemoteClient.Options.RetryOnStaleToken)
         {
             // A plugin reload rotates the credential.
             NoireRemoteClient.Resolver.Invalidate();
-            return await PostToAsync(Resolve(), member, args, mode, cancellationToken).ConfigureAwait(false);
+            return await PostToAsync(Resolve(), member, args, mode, cancellationToken, timeout).ConfigureAwait(false);
         }
     }
 
-    internal async Task<NoireRemoteEnvelope> PostToAsync(NoireRemoteInstance instance, string member, object? args, string? mode, CancellationToken cancellationToken)
+    // The listener runs the member for the timeout the request carries, and the wire waits two seconds more for its answer.
+    internal async Task<NoireRemoteEnvelope> PostToAsync(NoireRemoteInstance instance, string member, object? args, string? mode, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         if (string.IsNullOrWhiteSpace(member))
             throw new ArgumentException("A member name is required.", nameof(member));
 
         await NoireRemoteClient.VerifyAsync(instance, cancellationToken).ConfigureAwait(false);
 
-        var options = NoireRemoteClient.Options;
+        var callTimeout = timeout ?? NoireRemoteClient.Options.CallTimeout;
         var body = new NoireRemoteRequest
         {
             Args = ToArgs(args),
             Mode = mode,
             Protocol = NoireRemotePaths.Protocol,
-            TimeoutMs = (int)options.CallTimeout.TotalMilliseconds,
+            TimeoutMs = (int)callTimeout.TotalMilliseconds,
         };
 
         return await RemoteWireTransport.SendEnvelopeAsync(
@@ -302,7 +323,7 @@ public sealed class NoireRemoteApi
             HttpMethod.Post,
             NoireRemotePaths.Member(Name, member),
             body,
-            options.CallTimeout.Add(TimeSpan.FromSeconds(2)),
+            callTimeout.Add(TimeSpan.FromSeconds(2)),
             cancellationToken).ConfigureAwait(false);
     }
 
